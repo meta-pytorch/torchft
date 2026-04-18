@@ -25,26 +25,41 @@ WATCHDOG_TIMEOUT_SEC = "TORCHFT_WATCHDOG_TIMEOUT_SEC"
 
 
 class _TimerHandle:
-    def __init__(self) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop = loop
         self._timer_handle: Optional[asyncio.TimerHandle] = None
         self._cancelled = False
 
     def set_timer_handle(self, timer_handle: asyncio.TimerHandle) -> None:
         with self._lock:
             if self._cancelled:
+                # Called from within the event loop thread, so direct cancel is safe.
                 timer_handle.cancel()
                 self._timer_handle = None
             else:
                 self._timer_handle = timer_handle
 
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
     def cancel(self) -> None:
         with self._lock:
             assert not self._cancelled, "timer can only be cancelled once"
             self._cancelled = True
-            if self._timer_handle is not None:
-                self._timer_handle.cancel()
-                self._timer_handle = None
+            timer_handle = self._timer_handle
+            self._timer_handle = None
+
+        if timer_handle is not None:
+            # Schedule cancellation on the event loop thread: TimerHandle.cancel()
+            # is not thread-safe, and with uvloop uv_timer_stop segfaults when
+            # called off the loop thread.
+            try:
+                self._loop.call_soon_threadsafe(timer_handle.cancel)
+            except RuntimeError:
+                if not self._loop.is_closed():
+                    raise
 
 
 class _TimeoutManager:
@@ -160,7 +175,7 @@ class _TimeoutManager:
         loop = self._maybe_start_event_loop()
 
         timed_fut: Future[T] = Future()
-        handle: _TimerHandle = _TimerHandle()
+        handle: _TimerHandle = _TimerHandle(loop)
         loop.call_soon_threadsafe(
             self._register_callback,
             loop,
@@ -216,7 +231,7 @@ class _TimeoutManager:
                 self._del_queue.put(box.pop())
 
         loop.call_soon_threadsafe(
-            self._register_callback, loop, handler, timeout, _TimerHandle()
+            self._register_callback, loop, handler, timeout, _TimerHandle(loop)
         )
 
     @classmethod
@@ -227,9 +242,13 @@ class _TimeoutManager:
         timeout: timedelta,
         handle: _TimerHandle,
     ) -> None:
+        def wrapped_callback() -> None:
+            if not handle.is_cancelled():
+                callback()
+
         timer_handle = loop.call_later(
             timeout.total_seconds(),
-            callback,
+            wrapped_callback,
         )
         handle.set_timer_handle(timer_handle)
 
@@ -240,7 +259,7 @@ class _TimeoutManager:
         self._clear_del_queue()
 
         loop = self._maybe_start_event_loop()
-        handle = _TimerHandle()
+        handle = _TimerHandle(loop)
 
         loop.call_soon_threadsafe(
             self._register_callback, loop, callback, timeout, handle

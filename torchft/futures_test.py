@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import asyncio
 import threading
 from datetime import timedelta
 from unittest import skipUnless, TestCase
@@ -14,6 +15,7 @@ from torch.futures import Future
 from torchft.futures import (
     _TIMEOUT_MANAGER,
     _TimeoutManager,
+    _TimerHandle,
     context_timeout,
     future_timeout,
     future_wait,
@@ -127,6 +129,84 @@ class FuturesTest(TestCase):
         manager._del_queue.put(event)
         with self.assertRaisesRegex(AssertionError, "other references"):
             manager._clear_del_queue()
+
+    def test_timer_handle_cancel_uses_call_soon_threadsafe(self) -> None:
+        """Cancelling from outside the event loop must go via call_soon_threadsafe.
+
+        With uvloop the underlying uv_timer_stop is NOT thread-safe; calling it
+        directly from a non-event-loop thread causes a SIGSEGV (issue #316).
+        """
+        mock_loop = Mock()
+        mock_timer_handle = Mock()
+
+        handle = _TimerHandle(mock_loop)
+        handle.set_timer_handle(mock_timer_handle)
+        handle.cancel()
+
+        # cancel() must delegate to call_soon_threadsafe, not call directly
+        mock_loop.call_soon_threadsafe.assert_called_once_with(mock_timer_handle.cancel)
+        mock_timer_handle.cancel.assert_not_called()
+
+    def test_timer_handle_cancel_before_set_cancels_on_loop_thread(self) -> None:
+        mock_loop = Mock()
+        mock_timer_handle = Mock()
+
+        handle = _TimerHandle(mock_loop)
+        handle.cancel()
+        handle.set_timer_handle(mock_timer_handle)
+
+        mock_loop.call_soon_threadsafe.assert_not_called()
+        mock_timer_handle.cancel.assert_called_once_with()
+
+    def test_timer_handle_cancel_closed_loop(self) -> None:
+        mock_loop = Mock()
+        mock_loop.call_soon_threadsafe.side_effect = RuntimeError(
+            "Event loop is closed"
+        )
+        mock_loop.is_closed.return_value = True
+        mock_timer_handle = Mock()
+
+        handle = _TimerHandle(mock_loop)
+        handle.set_timer_handle(mock_timer_handle)
+        handle.cancel()
+
+        mock_loop.call_soon_threadsafe.assert_called_once_with(mock_timer_handle.cancel)
+        mock_timer_handle.cancel.assert_not_called()
+
+    def test_cancelled_timer_does_not_fire_queued_callback(self) -> None:
+        """A timer whose callback is already ready when cancel() runs must not fire."""
+        loop = asyncio.new_event_loop()
+        handle = _TimerHandle(loop)
+        blocked = threading.Event()
+        release = threading.Event()
+        drained = threading.Event()
+        fired: list[bool] = []
+
+        def blocker() -> None:
+            blocked.set()
+            assert release.wait(5.0)
+
+        def setup() -> None:
+            loop.call_soon(blocker)
+            _TimeoutManager._register_callback(
+                loop, lambda: fired.append(True), timedelta(0), handle
+            )
+
+        loop.call_soon(setup)
+        worker = threading.Thread(target=loop.run_forever, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(blocked.wait(5.0))
+            handle.cancel()
+            release.set()
+            loop.call_soon_threadsafe(drained.set)
+            self.assertTrue(drained.wait(5.0))
+            self.assertEqual(fired, [])
+        finally:
+            release.set()
+            loop.call_soon_threadsafe(loop.stop)
+            worker.join(5.0)
+            loop.close()
 
     # Test that when a timeout handle gets stuck, `sys.exit(1)` is called
     @patch("sys.exit")
