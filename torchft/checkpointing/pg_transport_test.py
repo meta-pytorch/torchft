@@ -104,6 +104,13 @@ class PGTransportLiveTest(TestCase):
     """Tests for the chunked receiver's live-apply path (set_live_state_dict)."""
 
     def setUp(self) -> None:
+        # make_state_dict() builds a DeviceMesh, which needs a process group.
+        if not torch.distributed.is_initialized():
+            torch.distributed.init_process_group(
+                backend="gloo", rank=0, world_size=1, store=torch.distributed.HashStore()
+            )
+            self.addCleanup(torch.distributed.destroy_process_group)
+
         self.store = TCPStore(
             host_name="127.0.0.1", port=0, is_master=True, wait_for_workers=False
         )
@@ -206,7 +213,7 @@ class PGTransportLiveTest(TestCase):
         live: dict[str, object] = {
             "rank": torch.tensor([1, 2], device=device),  # wrong shape
         }
-        with self.assertRaisesRegex(AssertionError, "shape mismatch"):
+        with self.assertRaisesRegex(ValueError, "shape mismatch"):
             self._roundtrip(expected, live)
 
     def test_live_dtype_mismatch_guard(self) -> None:
@@ -217,7 +224,7 @@ class PGTransportLiveTest(TestCase):
         live: dict[str, object] = {
             "rank": torch.tensor([1, 2, 3], dtype=torch.int64, device=device),
         }
-        with self.assertRaisesRegex(AssertionError, "dtype mismatch"):
+        with self.assertRaisesRegex(ValueError, "dtype mismatch"):
             self._roundtrip(expected, live)
 
 
