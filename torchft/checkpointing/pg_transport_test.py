@@ -107,7 +107,10 @@ class PGTransportLiveTest(TestCase):
         # make_state_dict() builds a DeviceMesh, which needs a process group.
         if not torch.distributed.is_initialized():
             torch.distributed.init_process_group(
-                backend="gloo", rank=0, world_size=1, store=torch.distributed.HashStore()
+                backend="gloo",
+                rank=0,
+                world_size=1,
+                store=torch.distributed.HashStore(),
             )
             self.addCleanup(torch.distributed.destroy_process_group)
 
