@@ -293,14 +293,16 @@ class PGTransport(CheckpointTransport[T]):
             target = live_leaves.get(paths[pos])
             if isinstance(target, torch.Tensor):
                 local = target.to_local() if isinstance(target, DTensor) else target
-                assert base.shape == local.shape, (
-                    f"live tensor shape mismatch at {paths[pos]}: "
-                    f"received {tuple(base.shape)}, live {tuple(local.shape)}"
-                )
-                assert base.dtype == local.dtype, (
-                    f"live tensor dtype mismatch at {paths[pos]}: "
-                    f"received {base.dtype}, live {local.dtype}"
-                )
+                if base.dtype != local.dtype:
+                    raise ValueError(
+                        f"live checkpoint tensor dtype mismatch at {paths[pos]}: "
+                        f"received {base.dtype}, live {local.dtype}"
+                    )
+                if base.shape != local.shape:
+                    raise ValueError(
+                        f"live checkpoint tensor shape mismatch at {paths[pos]}: "
+                        f"received {tuple(base.shape)}, live {tuple(local.shape)}"
+                    )
                 local.copy_(base)
                 # Return the live leaf itself (a DTensor stays a DTensor) so the
                 # recovered tree keeps the exact structure the sender exported,
@@ -330,7 +332,10 @@ class PGTransport(CheckpointTransport[T]):
         # chunk is copied into those live tensors as it arrives instead of
         # staging the whole state in device buffers. The live tree must be
         # structurally identical to the tree the sending manager exported.
-        live_target = self._live_state_dict() if self._live_state_dict else None
+        # Honor both entry points: set_live_state_dict() is explicit, while the
+        # constructor's state_dict= argument is the pre-existing inplace contract.
+        live_provider = self._live_state_dict or self._state_dict
+        live_target = live_provider() if live_provider else None
         live_leaves: dict[KeyPath, object] = (
             dict(tree_flatten_with_path(live_target)[0]) if live_target is not None else {}
         )
