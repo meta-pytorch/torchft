@@ -8,6 +8,7 @@ import gc
 import json
 import os
 import sys
+import threading
 import weakref
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import timedelta
@@ -785,6 +786,31 @@ class ProcessGroupTest(TestCase):
         self.assertEqual(pg.reconfigure_count, 1)
 
         self.assertEqual(repr(wrapper), "ProcessGroupWrapper(pg=ProcessGroupDummy())")
+
+    def test_process_group_wrapper_concurrent_abort(self) -> None:
+        """A second abort() waits for an in-flight abort and doesn't repeat it."""
+        started = threading.Event()
+        release = threading.Event()
+        inner = Mock()
+
+        def slow_abort() -> None:
+            started.set()
+            release.wait()
+
+        inner.abort.side_effect = slow_abort
+        wrapper = ProcessGroupWrapper(pg=inner)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(wrapper.abort)
+            self.assertTrue(started.wait(10))
+            second = executor.submit(wrapper.abort, errored=False)
+            self.assertFalse(second.done())
+            release.set()
+            first.result(timeout=10)
+            second.result(timeout=10)
+
+        inner.abort.assert_called_once()
+        self.assertIsNone(wrapper._pg)
 
     def test_error_swallowing_process_group_wrapper(self) -> None:
         pg = ProcessGroupDummy(0, 1)

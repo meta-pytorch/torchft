@@ -548,6 +548,14 @@ class ProcessGroupWrapper(ProcessGroup):
         self._rank: int | None = None
         self._uuid: int | None = None
         self._global_ranks: list[int] | None = None
+        # Serializes abort() of the current PG: timeout callbacks abort from
+        # the TimeoutManager thread while reconfigure() aborts from the caller.
+        # Aborting the same NCCL comm twice is a use-after-free, and creating a
+        # new PG while the old abort is in flight can deadlock on device
+        # synchronization. A later caller blocks until the in-flight abort
+        # returns (including the TimeoutManager thread) and then no-ops. It does
+        # not guard PG creation in reconfigure().
+        self._abort_lock = threading.Lock()
 
         self.errors_logger: logging.Logger = logging.getLogger("torchft_errors")
 
@@ -611,23 +619,24 @@ class ProcessGroupWrapper(ProcessGroup):
                     "error": "process_group_abort",
                 },
             )
-        pg = self._pg
-        if pg is not None:
+        with self._abort_lock:
+            pg = self._pg
+            self._pg = None
+            if pg is None:
+                return
             if hasattr(pg, "abort"):
                 pg.abort()
-            else:
+                return
+            backend = None
+            try:
+                if torch.cuda.is_available():
+                    backend = pg._get_backend(torch.device("cuda"))
+                elif torch.xpu.is_available():
+                    backend = pg._get_backend(torch.device("xpu"))
+            except RuntimeError:
                 backend = None
-                try:
-                    if torch.cuda.is_available():
-                        backend = pg._get_backend(torch.device("cuda"))
-                    elif torch.xpu.is_available():
-                        backend = pg._get_backend(torch.device("xpu"))
-                except RuntimeError:
-                    backend = None
-                if backend is not None and hasattr(backend, "abort"):
-                    backend.abort()
-
-            self._pg = None
+            if backend is not None and hasattr(backend, "abort"):
+                backend.abort()
 
     def shutdown(self) -> None:
         # TODO: abort PG if possible
