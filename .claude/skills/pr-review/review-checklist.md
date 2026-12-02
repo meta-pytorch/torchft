@@ -14,26 +14,35 @@ managed collectives (`Manager.allreduce`, `wrap_future`) ->
   wait, or subprocess interaction: what happens if the peer dies, the
   lighthouse is unreachable, or the call times out? The error must reach
   `Manager.report_error` (directly or through a managed future/work) and
-  make `should_commit` return `False` on every replica. It must not raise
-  out of the training step, hang, or be swallowed silently.
-- [ ] **Bounded waits.** Every blocking wait has a timeout derived from the
-  `Manager`'s `timeout`, `quorum_timeout`, or `connect_timeout`, or an
-  explicit argument (diff check: `.wait()`, `.result()`, `join()`,
-  `queue.get()`, `recv` with no timeout). A wait with no timeout turns a dead
-  peer into a hung job.
-- [ ] **Commit consistency.** No replica can commit a step that another
-  replica discards. State changes (parameters, optimizer, step counters,
+  make `should_commit` return `False` on every rank of that replica group.
+  It must not hang, crash the process, or be swallowed silently. The
+  existing designed raises (quorum after `quorum_retries`, `should_commit`
+  after `max_retries` consecutive failures) are not findings.
+- [ ] **Bounded waits.** Every blocking wait is bounded somewhere in its
+  chain. A `.wait()` or `.result()` with no argument is fine on a managed
+  work or future: the process group timeout, `Manager.wrap_future`'s
+  timeout, `opts.timeout`, or the quorum timeout bounds it. Flag only waits
+  with no bound anywhere: raw `threading`, `queue`, or socket calls, or
+  futures that are not wrapped by the `Manager`. Trace the bound before you
+  report one. A wait with no bound turns a dead peer into a hung job.
+- [ ] **Commit consistency.** The `should_commit` vote is per replica group:
+  all ranks of a group commit or all discard. Different replica groups can
+  decide differently by design; a group that discards heals at the next
+  quorum. State changes (parameters, optimizer, step counters,
   `batches_committed`, data loader position) happen only after a successful
   `should_commit`, or are rolled back when it fails.
 - [ ] **Healing and recovery.** A replica that rejoins receives a complete
   and consistent state: everything registered with
-  `register_state_dict_fn` / `set_state_dict_fns`, at the step the quorum
+  `register_state_dict_fn` (`set_state_dict_fns` is deprecated), at the step the quorum
   agreed on. New training state that is not part of the recovered state
   dict silently diverges after a heal.
-- [ ] **State dict access.** Reads of user state for a live checkpoint go
-  through `allow_state_dict_read` / `disallow_state_dict_read` and the
-  rwlock in `checkpointing/_rwlock.py`. A transport must not read the state
-  while the optimizer mutates it.
+- [ ] **State dict access.** A checkpoint transport reads user state only
+  under the read lock of the rwlock in `checkpointing/_rwlock.py` (as
+  `Manager._manager_state_dict` and the HTTP transport do). Code that
+  mutates registered state outside the normal step, as LocalSGD/DiLoCo do,
+  brackets it with `disallow_state_dict_read` / `allow_state_dict_read`.
+  Do not ask for these calls on paths that only use `should_commit`
+  (DDP, `OptimizerWrapper`).
 - [ ] **Process group lifecycle.** After an error the process group is
   aborted and reconfigured, not reused. `abort()` / `shutdown()` cannot
   hang (NCCL abort must not wait on a stuck kernel; `ProcessGroupBaby*`
@@ -43,17 +52,20 @@ managed collectives (`Manager.allreduce`, `wrap_future`) ->
 - [ ] **Errored state.** Errors are cleared only at the start of the next
   quorum. A new path that resets or ignores `errored()` mid-step lets a bad
   step commit.
-- [ ] **Retries.** Retry loops are bounded (`max_retries`,
-  `quorum_retries`), back off, and do not retry an operation that is not
-  idempotent.
+- [ ] **Retries.** New retry loops are bounded, back off, and do not retry
+  an operation that is not idempotent.
 
 ## 2. Distributed Correctness
 
-- [ ] **Same decisions on every rank.** Control flow that decides whether to
-  issue a collective comes from quorum results or values all ranks agree
-  on, not from local timers, local errors, `time.time()`, random state, or
-  set/dict iteration order. Otherwise some ranks issue the collective and
-  others do not, and the job deadlocks.
+- [ ] **Same decisions on every rank.** For collectives on an unmanaged or
+  inner process group, the decision to issue a collective comes from quorum
+  results or values all ranks agree on, not from local timers,
+  `time.time()`, random state, or set/dict iteration order. Otherwise some
+  ranks issue it and others do not, and the job hangs. Exception: managed
+  collectives skip work after a local error by design
+  (`Manager.allreduce` returns a dummy work when `errored()`); peers
+  recover through the timeout, abort, and the next quorum. That is not a
+  finding.
 - [ ] **Collective order.** All ranks issue the same collectives in the
   same order with matching shapes and dtypes. Check new loops over
   parameters, fragments, or buckets: the iteration order must be
@@ -83,7 +95,7 @@ managed collectives (`Manager.allreduce`, `wrap_future`) ->
 - [ ] **Locks and async.** No lock held across an `.await`; no blocking call
   on a tokio worker thread; no new lock order that can deadlock with an
   existing one.
-- [ ] **Timeouts and errors.** gRPC calls have deadlines; errors map to a
+- [ ] **Timeouts and errors.** New blocking gRPC calls have deadlines; errors map to a
   `Status` and then to a Python exception, not a panic (diff check:
   `unwrap()`, `expect(` on network or user input in non-test code).
 - [ ] **Protocol compatibility.** Changes to `proto/torchft.proto` keep field
@@ -103,8 +115,8 @@ transport, TCPStore) with no authentication. It is for trusted networks only.
   `weights_only=True`, or similar on data from a peer, the network, or a
   checkpoint (diff check). Do not weaken an existing `weights_only=True`
   default.
-- [ ] **Network surface.** New listeners reuse the existing bind
-  configuration and do not add endpoints that execute code, read arbitrary
+- [ ] **Network surface.** New listeners follow the nearest existing
+  listener's bind behavior and do not add endpoints that execute code, read arbitrary
   files, or expose state without need.
 - [ ] **Input validation.** Sizes, lengths, and indices received from peers
   are validated before allocation or indexing.
@@ -142,16 +154,16 @@ transport, TCPStore) with no authentication. It is for trusted networks only.
   logger).
 - [ ] **Interface contracts.** New contracts between components (who aborts,
   who owns a future, who releases a resource) are documented in the code.
-- [ ] **Public API.** New public names have docstrings, appear in
-  `docs/source/*.rst` when user facing, and have an external caller.
-  Module-local helpers start with `_`.
-- [ ] **Errors over warnings.** Unsupported configurations raise early with
-  a clear message instead of logging and continuing.
+- [ ] **Public API.** New public names have docstrings. Module-local
+  helpers start with `_`.
+- [ ] **Errors over warnings.** New unsupported configurations raise early
+  with a clear message instead of logging and continuing. Changing an
+  existing warning into an error is a BC change (see bc-guidelines.md).
 
 ## 7. Testing
 
-- [ ] **Tests can fail.** Each new test fails without the fix and asserts
-  the behavior it claims. Mocks do not replace the code under test.
+- [ ] **Tests can fail.** Each new test asserts the behavior it claims (for
+  a bug fix, it fails without the fix). Mocks do not replace the code under test.
 - [ ] **Failure paths are tested.** Fault-tolerance changes have a test that
   injects the failure (e.g. `FakeProcessGroupWrapper`,
   `ErrorSwallowingProcessGroupWrapper`, failure injection in the
@@ -162,12 +174,14 @@ transport, TCPStore) with no authentication. It is for trusted networks only.
   bounds, not the thing tested.
 - [ ] **Placement and cost.** Tests sit next to the code as `*_test.py`;
   multi-replica tests use the existing integration harness; GPU-only tests
-  are skipped cleanly without GPUs. Rust changes have `cargo test` coverage.
+  are skipped cleanly without GPUs. Changes to Rust quorum or protocol
+  logic have `cargo test` coverage.
 - [ ] **Deleted tests.** A test removed without explanation is a finding.
 
 ## 8. Scope and Description
 
 - [ ] One concern per PR; no unrelated renames or reformatting.
-- [ ] The description states the problem, the fix, and how it was tested,
-  and matches the code.
+- [ ] When the PR has a description, it matches the code. Export PRs from
+  Meta's internal repository (meta-codesync) can have no body; that is not a
+  finding.
 - [ ] Workarounds for PyTorch or NCCL issues have a TODO with an issue link.
