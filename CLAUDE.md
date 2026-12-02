@@ -33,9 +33,10 @@ Rebuild (`pip install -e .`) after changing `src/` or `proto/`.
 ## Rules
 
 - torchft is a released library: public APIs need deprecation before removal.
-- Code runs on every replica and rank. Collectives on unmanaged process
-  groups must be issued in the same order on every rank; rank-dependent
-  control flow there can hang the job.
+- Code runs on every replica and rank. Every rank issues the same
+  collectives in the same order with the same shapes; rank-dependent
+  control flow can hang the job. Exception: managed collectives skip work
+  after `Manager.errored()`.
 - Failures must be reported to the `Manager` (`report_error`) and surface at
   `should_commit` (per replica group), not crash or hang the step.
 - New code must not deserialize peer data with `pickle` or `torch.load` without

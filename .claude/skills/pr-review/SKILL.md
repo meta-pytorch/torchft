@@ -11,8 +11,8 @@ backward compatibility.
 
 torchft code runs on every rank of every replica group, and any of them can
 fail at any time. A change that is correct on the happy path can deadlock the
-job, commit a step on one replica but not another, or leak a process group
-when a peer dies. **Review every changed line as if a peer fails right
+job, commit a step on some ranks of a replica group but not others, or leak
+a process group when a peer dies. **Review every changed line as if a peer fails right
 before, during, and after it.**
 
 ## Usage Modes
@@ -53,7 +53,9 @@ Detected by `<formatted_context>`, `<pr_or_issue_body>`, and `<comments>` tags
 in the prompt. PR metadata, the description, and all comments are already in
 the prompt. The checkout is shallow, so get the diff with `gh pr diff <N>`
 rather than `git diff`. If `gh pr diff` fails because the diff is too large,
-list files with `gh pr view <N> --json files` and read them in the checkout.
+list files with `gh pr view <N> --json files`, read them in the checkout, and
+report only on code the PR plausibly changed. The action resets `.claude/` and
+`CLAUDE.md` to the base branch; read the PR's versions under `.claude-pr/`.
 Allowed read-only commands: `gh pr view`, `gh pr diff`, `gh pr list`,
 `gh issue view`. `gh api`, curl and WebFetch are blocked. Post the result as
 described in "Posting".
@@ -86,20 +88,20 @@ Read the triggering comment first; it decides what to answer.
    torchft's contract is that errors are reported to the `Manager` and the
    step is discarded at `should_commit`, not that the process crashes or
    hangs.
-4. **Every rank must make the same decisions.** Rank-dependent control flow,
-   different collective order, or a collective that only some ranks issue
-   deadlocks the job. Check decisions derived from local state (timers,
-   local errors, dict ordering, `time.time()`) that should come from the
-   quorum.
+4. **Every rank must make the same decisions.** Every rank issues the same
+   collectives in the same order. Rank-dependent control flow, or decisions
+   from timers, dict ordering, or `time.time()`, can hang the job. Managed
+   collectives skipping work after `errored()` is by design, and replica
+   groups can commit differently; see review-checklist.md.
 5. **Review the design, not just the implementation.** Question new flags,
    env vars, side channels, and new public API. Prefer the smallest change.
 6. **Skip what tools check.** Formatting (ufmt, rustfmt, clang-format), lint
    (flake8, pyrefly), and test pass/fail are not findings.
 7. **Separate blocking from non-blocking.** Blocking: a concrete correctness
    or security bug, deadlock or hang, an unannounced BC break with no
-   deprecation, an unaddressed maintainer request (see below), a bug fix
-   with no test, or a test that cannot fail. A missing test blocks only when
-   review-checklist.md requires one. Everything else is non-blocking; write
+   deprecation, an unaddressed maintainer request (see below), a
+   fault-tolerance change with no failure-injection test, or a test that
+   cannot fail. Everything else is non-blocking; write
    "non-blocking" in it. Do not stretch a point to make it blocking.
 8. **Be specific.** Reference `file:line`, the problem, its consequence, and
    the smallest fix.
@@ -133,8 +135,10 @@ pushback. A request marked optional ("nit", "up to you") is not required.
 Report each unaddressed request as a blocking finding that names the
 maintainer and what they asked.
 
-In GitHub Actions mode you can't check access levels. Report an
-unaddressed request as non-blocking and name the commenter.
+In GitHub Actions mode you can't check access levels. Use
+`gh pr view <N> --json comments,reviews`: treat `authorAssociation` OWNER,
+MEMBER, or COLLABORATOR as maintainer, ignore bots, and report an
+unaddressed request as non-blocking.
 
 ## Re-reviews converge
 
@@ -236,8 +240,14 @@ changes and `COMMENT` otherwise.
 With no inline comments, `create_and_submit_pull_request_review` posts the
 review in one call. Only if the review tools fail: delete any pending review,
 post inline comments with `mcp__github_inline_comment__create_inline_comment`
-(`confirmed: true`), and post the body with `gh pr review <N>
---request-changes|--comment --body "<body>"`.
+(`confirmed: true`), and post the body with a quoted heredoc so backticks
+are not run by the shell:
+
+```bash
+gh pr review <N> --request-changes|--comment --body-file - <<'EOF'
+<body>
+EOF
+```
 
 Then replace your tracking comment with one line: the verdict and a link to
-the review.
+the PR. The review tools return no review URL; do not invent one.

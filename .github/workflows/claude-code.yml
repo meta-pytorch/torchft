@@ -43,7 +43,7 @@ jobs:
         comments. Never approve a PR: use COMMENT or REQUEST_CHANGES.
 
         After posting a PR review, your tracking comment is one line: the
-        verdict and a link to the review. For other requests, lead the tracking
+        verdict and a link to the PR. For other requests, lead the tracking
         comment with a one-sentence answer and put long details in a GitHub
         collapsible section. Don't include task checklists.
 

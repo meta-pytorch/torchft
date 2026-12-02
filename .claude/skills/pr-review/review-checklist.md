@@ -36,13 +36,14 @@ managed collectives (`Manager.allreduce`, `wrap_future`) ->
   `register_state_dict_fn` (`set_state_dict_fns` is deprecated), at the step the quorum
   agreed on. New training state that is not part of the recovered state
   dict silently diverges after a heal.
-- [ ] **State dict access.** A checkpoint transport reads user state only
-  under the read lock of the rwlock in `checkpointing/_rwlock.py` (as
-  `Manager._manager_state_dict` and the HTTP transport do). Code that
-  mutates registered state outside the normal step, as LocalSGD/DiLoCo do,
-  brackets it with `disallow_state_dict_read` / `allow_state_dict_read`.
-  Do not ask for these calls on paths that only use `should_commit`
-  (DDP, `OptimizerWrapper`).
+- [ ] **State dict access.** The `Manager` calls the user state dict
+  functions under `_state_dict_lock`. A transport that keeps serving after
+  `send_checkpoint` returns serves its own copy and stops at
+  `disallow_checkpoint()` (called from `should_commit`). Code that mutates
+  registered state while no `should_commit` gates it (the LocalSGD/DiLoCo
+  inner steps) brackets the mutation with `disallow_state_dict_read` /
+  `allow_state_dict_read`. Do not ask for these calls on DDP or
+  `OptimizerWrapper` paths.
 - [ ] **Process group lifecycle.** After an error the process group is
   aborted and reconfigured, not reused. `abort()` / `shutdown()` cannot
   hang (NCCL abort must not wait on a stuck kernel; `ProcessGroupBaby*`
@@ -121,7 +122,8 @@ transport, TCPStore) with no authentication. It is for trusted networks only.
 - [ ] **Input validation.** Sizes, lengths, and indices received from peers
   are validated before allocation or indexing.
 - [ ] **CI and workflows.** Third-party Actions and dependencies pinned by
-  commit SHA (first-party `pytorch/*` and `meta-pytorch/*` exempt); no
+  commit SHA (`actions/*`, `pytorch/*`, and `meta-pytorch/*` exempt, as the
+  existing workflows do); no
   secrets in workflow files; `pull_request_target` and comment triggers do
   not run untrusted code with write tokens.
 
@@ -170,8 +172,9 @@ transport, TCPStore) with no authentication. It is for trusted networks only.
   `*_integ_test.py` harness), not only the happy path.
 - [ ] **Deterministic.** No `time.sleep` for synchronization; use events,
   barriers, or futures (diff check: `sleep(`). No dependence on thread
-  scheduling or wall-clock timing. Timeouts in tests are generous upper
-  bounds, not the thing tested.
+  scheduling or wall-clock timing. A sleep that lets a timeout under test
+  expire (heartbeat, join) is fine. Other timeouts in tests are generous
+  upper bounds.
 - [ ] **Placement and cost.** Tests sit next to the code as `*_test.py`;
   multi-replica tests use the existing integration harness; GPU-only tests
   are skipped cleanly without GPUs. Changes to Rust quorum or protocol
