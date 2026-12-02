@@ -1,0 +1,53 @@
+name: Claude Code
+
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [opened]
+
+jobs:
+  claude-code:
+    uses: pytorch/test-infra/.github/workflows/_claude-code.yml@main
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    secrets: inherit
+    with:
+      # The AWS session and the GitHub App token expire 1h after job start.
+      timeout_minutes: 55
+      # "[1m]": without it Claude Code assumes a 200K window for this Bedrock id.
+      model: global.anthropic.claude-opus-5-5[1m]
+      # Added to the action's tag-mode defaults (file edits, git commit/push).
+      # The GitHub MCP review tools post the body, verdict and inline comments
+      # as one review; `gh pr review` and the inline-comment tool are the
+      # fallback. `gh api` is not allowed because it can write anything.
+      additional_claude_args: >-
+        --allowedTools "Skill,Bash(gh issue view:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr list:*),Bash(gh pr review:*),mcp__github_inline_comment__create_inline_comment,mcp__github__create_pending_pull_request_review,mcp__github__add_comment_to_pending_review,mcp__github__submit_pending_pull_request_review,mcp__github__delete_pending_pull_request_review,mcp__github__create_and_submit_pull_request_review"
+        --effort high
+      settings: |
+        {
+          "alwaysThinkingEnabled": true,
+          "env": {
+            "API_TIMEOUT_MS": "180000",
+            "CLAUDE_CODE_MAX_RETRIES": "2"
+          }
+        }
+      append_system_prompt: |
+        When asked to review a PR (including "review again" or a question about
+        a PR), your first action is to invoke the Skill tool with skill
+        "pr-review", before reading the diff. It contains torchft's review
+        checklist, output format, and how to post one PR review with inline
+        comments. Never approve a PR: use COMMENT or REQUEST_CHANGES.
+
+        After posting a PR review, your tracking comment is one line: the
+        verdict and a link to the PR. For other requests, lead the tracking
+        comment with a one-sentence answer and put long details in a GitHub
+        collapsible section. Don't include task checklists.
+
+        To read another issue or PR, use `gh issue view` or `gh pr view` with
+        `--json title,body,comments`. Use `gh pr diff` for diffs and
+        `gh pr list --search` to find related PRs. `gh api`, curl and WebFetch
+        are blocked.
