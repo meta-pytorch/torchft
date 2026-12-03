@@ -78,17 +78,21 @@ class FuturesTest(TestCase):
         with context_timeout(fail, timedelta(seconds=10)):
             pass
 
-    @skipUnless(torch.cuda.is_available(), "CUDA is required for this test")
+    @skipUnless(torch.accelerator.is_available(), "no accelerator is available")
     def test_stream_timeout(self) -> None:
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
+
+        # callback runs on the timeout manager's event loop thread, where
+        # self.fail() would only be logged, so record the call and assert below
+        timed_out: list[None] = []
 
         def callback() -> None:
-            self.fail()
+            timed_out.append(None)
 
         stream_timeout(callback, timeout=timedelta(seconds=0.01))
 
         # make sure event completes
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
         # make sure that event is deleted on the deletion queue
         item = _TIMEOUT_MANAGER._del_queue.get(timeout=10.0)
@@ -96,6 +100,7 @@ class FuturesTest(TestCase):
         del item
 
         self.assertEqual(_TIMEOUT_MANAGER._clear_del_queue(), 1)
+        self.assertEqual(timed_out, [], "the event was not complete at the timeout")
 
     def test_clear_del_queue(self) -> None:
         manager = _TimeoutManager()
