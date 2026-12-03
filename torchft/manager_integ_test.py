@@ -48,8 +48,6 @@ from torchft.process_group import (
 logging.basicConfig(level=logging.INFO)
 logger: logging.Logger = logging.getLogger(__name__)
 
-INIT_LOCK: threading.Lock = threading.Lock()
-
 
 class MyModel(nn.Module):
     def __init__(self, in_dim: int = 3, out_dim: int = 4) -> None:
@@ -79,6 +77,24 @@ class MyModel(nn.Module):
         self, batch_size: int, device: torch.device = torch.device("cpu")
     ) -> torch.Tensor:
         return torch.randint(3, (batch_size,), device=device)
+
+
+def _same_init_model() -> "MyModel":
+    """A MyModel with the same weights in every replica, so tests with
+    init_sync=False start in sync.
+
+    The weights come from a generator of its own, not torch's global RNG.
+    Replicas are threads in one process, so seeding the global RNG and then
+    building the model is not enough: any other thread drawing from it in
+    between (another replica's training loop, or a thread a previous test left
+    running) gives this replica different weights.
+    """
+    m = MyModel()
+    generator = torch.Generator().manual_seed(42)
+    with torch.no_grad():
+        for p in m.parameters():
+            p.uniform_(-0.5, 0.5, generator=generator)
+    return m
 
 
 class InjectedFailure(Exception):
@@ -313,11 +329,7 @@ def ddp_train_loop(
         )
         stack.callback(lambda: manager.shutdown(wait=False))
 
-        with INIT_LOCK:
-            # We need to lock during init for testing init_sync=False as all
-            # threads share the same RNG
-            torch.manual_seed(42)
-            m: nn.Module = MyModel()
+        m: nn.Module = _same_init_model()
 
         m: nn.Module = DistributedDataParallel(manager, m)
         optimizer: optim.Optimizer = OptimizerWrapper(
