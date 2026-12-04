@@ -140,15 +140,36 @@ class SetupLoggerTest(TestCase):
 class TeeLogExporterTest(TestCase):
     def test_force_flush_flushes_every_exporter(self) -> None:
         first = MagicMock()
-        first.force_flush.return_value = True
+        first.force_flush.return_value = False
         second = MagicMock()
-        second.force_flush.return_value = False
+        second.force_flush.return_value = True
 
         tee = otel.TeeLogExporter(exporters=[first, second])
 
         self.assertFalse(tee.force_flush(1234))
         first.force_flush.assert_called_once_with(1234)
         second.force_flush.assert_called_once_with(1234)
+
+    def test_force_flush_skips_exporter_without_force_flush(self) -> None:
+        first = MagicMock()
+        first.force_flush.return_value = True
+        # No force_flush, like ConsoleLogRecordExporter before opentelemetry-sdk 1.46.
+        second = MagicMock(spec=["export", "shutdown"])
+
+        tee = otel.TeeLogExporter(exporters=[first, second])
+
+        self.assertTrue(tee.force_flush(1234))
+        first.force_flush.assert_called_once_with(1234)
+
+    def test_shutdown_accepts_timeout_millis(self) -> None:
+        first = MagicMock(spec=["export", "shutdown"])
+        second = MagicMock(spec=["export", "shutdown"])
+
+        tee = otel.TeeLogExporter(exporters=[first, second])
+        tee.shutdown(timeout_millis=5)
+
+        first.shutdown.assert_called_once_with()
+        second.shutdown.assert_called_once_with()
 
     def test_force_flush_succeeds_when_all_exporters_do(self) -> None:
         exporters = [MagicMock(), MagicMock()]

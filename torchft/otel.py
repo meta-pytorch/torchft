@@ -87,14 +87,19 @@ class TeeLogExporter(LogRecordExporter):
         # pyrefly: ignore [missing-attribute]
         return LogRecordExportResult.SUCCESS
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:
+        # Exporters before opentelemetry-sdk 1.46 take no arguments.
         for e in self._exporters:
             e.shutdown()
 
-    # Abstract on LogRecordExporter since opentelemetry-sdk 1.46.
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        results = [e.force_flush(timeout_millis) for e in self._exporters]
-        return all(results)
+    def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        # Abstract since opentelemetry-sdk 1.46; older console exporters have none.
+        ok = True
+        for e in self._exporters:
+            flush = getattr(e, "force_flush", None)
+            if flush is not None:
+                ok = bool(flush(timeout_millis)) and ok
+        return ok
 
 
 def setup_logger(name: str) -> None:
