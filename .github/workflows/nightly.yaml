@@ -6,16 +6,25 @@ on:
     - cron:  '15 11 * * *'
   # allow manual triggering
   workflow_dispatch:
+  # build (but never upload) when the wheel build itself changes
+  pull_request:
+    paths:
+      - ".github/workflows/nightly.yaml"
+      - "Dockerfile"
 
 jobs:
   nightly:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86_64 and aarch64 (manylinux_aarch64) wheels, each built natively
+        runs-on: ["ubuntu-latest", "ubuntu-24.04-arm"]
+    runs-on: ${{ matrix.runs-on }}
     steps:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-          architecture: x64
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install Dependencies
@@ -59,6 +68,7 @@ jobs:
         run: twine check --strict dist/*
 
       - name: Upload to Pypi
+        if: github.event_name != 'pull_request'
         run: twine upload --skip-existing dist/*
         env:
           TWINE_USERNAME: __token__
