@@ -4,15 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib
 import json
 import logging
 import os
 import time
-from typing import Any, List, Sequence, TYPE_CHECKING
+from typing import Any, List, Protocol, Sequence, TYPE_CHECKING
 
 from opentelemetry._logs import set_logger_provider
 from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 
@@ -31,6 +32,40 @@ else:
         LogRecordExporter,
         LogRecordExportResult,
     )
+
+
+class _LoggingHandlerFactory(Protocol):
+    """Constructor signature shared by every supported ``LoggingHandler``."""
+
+    def __call__(
+        self,
+        level: int = logging.NOTSET,
+        logger_provider: LoggerProvider | None = None,
+    ) -> logging.Handler: ...
+
+
+# opentelemetry-sdk 1.46 removed ``LoggingHandler`` from
+# ``opentelemetry.sdk._logs``; it now lives in the
+# opentelemetry-instrumentation-logging package with the same constructor.
+# Both are looked up when OTEL logging is set up, so that neither importing
+# torchft nor type checking depends on the installed SDK version.
+_LOGGING_HANDLER_MODULES: tuple[str, ...] = (
+    "opentelemetry.sdk._logs",
+    "opentelemetry.instrumentation.logging.handler",
+)
+
+
+def _load_logging_handler() -> _LoggingHandlerFactory | None:
+    for module_name in _LOGGING_HANDLER_MODULES:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        handler = getattr(module, "LoggingHandler", None)
+        if handler is not None:
+            return handler
+    return None
+
 
 _LOGGER_PROVIDER: dict[str, LoggerProvider] = {}
 # Path to the file containing OTEL resource attributes
@@ -56,6 +91,11 @@ class TeeLogExporter(LogRecordExporter):
         for e in self._exporters:
             e.shutdown()
 
+    # Abstract on LogRecordExporter since opentelemetry-sdk 1.46.
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        results = [e.force_flush(timeout_millis) for e in self._exporters]
+        return all(results)
+
 
 def setup_logger(name: str) -> None:
     if os.environ.get("TORCHFT_USE_OTEL", "false") == "false":
@@ -63,6 +103,14 @@ def setup_logger(name: str) -> None:
 
     if name in _LOGGER_PROVIDER:
         return
+
+    logging_handler = _load_logging_handler()
+    if logging_handler is None:
+        raise ImportError(
+            "TORCHFT_USE_OTEL is enabled, but the installed opentelemetry-sdk "
+            "no longer provides LoggingHandler (removed in 1.46). Install "
+            "opentelemetry-instrumentation-logging or use opentelemetry-sdk<1.46."
+        )
 
     torchft_otel_resource_attributes_json = os.environ.get(
         TORCHFT_OTEL_RESOURCE_ATTRIBUTES_JSON
@@ -88,7 +136,7 @@ def setup_logger(name: str) -> None:
         ],
     )
     logger_provider.add_log_record_processor(BatchLogRecordProcessor(exporter))
-    handler = LoggingHandler(level=logging.NOTSET, logger_provider=logger_provider)
+    handler = logging_handler(level=logging.NOTSET, logger_provider=logger_provider)
 
     # Attach OTLP handler to otel logger
     logging.getLogger(name).addHandler(handler)
