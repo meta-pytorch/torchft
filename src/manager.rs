@@ -73,6 +73,7 @@ struct ManagerState {
     should_commit_channel: broadcast::Sender<bool>,
     should_commit_failures: HashSet<i64>,
     should_commit_count: HashSet<i64>,
+    should_commit_steps: HashSet<i64>,
 
     lighthouse_client: LighthouseServiceClient<Channel>,
 }
@@ -151,6 +152,7 @@ impl Manager {
                 should_commit_channel: should_commit_tx,
                 should_commit_count: HashSet::new(),
                 should_commit_failures: HashSet::new(),
+                should_commit_steps: HashSet::new(),
 
                 lighthouse_client: client,
             }),
@@ -371,12 +373,29 @@ impl ManagerService for Arc<Manager> {
                 commit_failures: req.commit_failures,
                 reconfigure_handles: vec![req.reconfigure_handle.clone()],
             };
-            // TODO check step
             state.participants.insert(group_rank, member.clone());
             let rx = state.channel.subscribe();
 
             if (state.participants.len() as u64) == self.world_size {
                 let mut member = member;
+                // The workers of a replica group can end up at different
+                // steps, e.g. if only some of them recovered. The replica
+                // group is only as far as its slowest worker, so report the
+                // lowest step. If another replica group is ahead of it, the
+                // whole replica group then recovers.
+                let min_step = state
+                    .participants
+                    .values()
+                    .map(|p| p.step)
+                    .min()
+                    .unwrap_or(member.step);
+                if state.participants.values().any(|p| p.step != min_step) {
+                    warn!(
+                        "[Replica {}] workers are at different steps, using the lowest step {}",
+                        self.replica_id, min_step
+                    );
+                }
+                member.step = min_step;
                 member.reconfigure_handles = (0..self.world_size as i64)
                     .map(|rank| {
                         state.participants.get(&rank).map_or_else(String::new, |p| {
@@ -443,8 +462,6 @@ impl ManagerService for Arc<Manager> {
             req.should_commit
         );
 
-        // TODO: check step count
-
         let mut rx = {
             let mut state = self.state.lock().await;
 
@@ -452,11 +469,26 @@ impl ManagerService for Arc<Manager> {
                 state.should_commit_failures.insert(group_rank);
             }
             state.should_commit_count.insert(group_rank);
+            // A set of the step values, not keyed by group rank. A vote whose
+            // caller timed out stays here until the next decision, like in
+            // should_commit_count, and fails that decision if the step
+            // changed since. This fails safe: a stale step can only turn a
+            // yes into a no.
+            state.should_commit_steps.insert(req.step);
 
             let rx = state.should_commit_channel.subscribe();
 
             if state.should_commit_count.len() == self.world_size as usize {
-                let decision = state.should_commit_failures.len() == 0;
+                // The workers of a replica group must commit the same step,
+                // see the lowest step in quorum.
+                let same_step = state.should_commit_steps.len() == 1;
+                if !same_step {
+                    warn!(
+                        "[Replica {}] workers voted to commit different steps {:?}",
+                        self.replica_id, state.should_commit_steps
+                    );
+                }
+                let decision = state.should_commit_failures.len() == 0 && same_step;
                 info_with_replica!(
                     self.replica_id,
                     "should_commit completed should_commit={}",
@@ -471,6 +503,7 @@ impl ManagerService for Arc<Manager> {
                 // reset state
                 state.should_commit_count.clear();
                 state.should_commit_failures.clear();
+                state.should_commit_steps.clear();
                 let (should_commit_tx, _) = broadcast::channel(16);
                 state.should_commit_channel = should_commit_tx;
             }
@@ -773,6 +806,162 @@ mod tests {
         assert_eq!(resp.heal, false);
         assert_eq!(resp.commit_failures, 3);
         assert_eq!(resp.reconfigure_handles, vec!["handle".to_string()]);
+
+        Ok(())
+    }
+
+    async fn quorum(addr: String, group_rank: i64, step: i64) -> Result<ManagerQuorumResponse> {
+        let mut client = manager_client_new(addr, Duration::from_secs(10)).await?;
+
+        let mut request = tonic::Request::new(ManagerQuorumRequest {
+            group_rank,
+            step,
+            checkpoint_metadata: "addr".to_string(),
+            shrink_only: false,
+            init_sync: false,
+            commit_failures: 0,
+            reconfigure_handle: "handle".to_string(),
+        });
+        request.set_timeout(Duration::from_secs(10));
+        let resp = client.quorum(request).await?;
+
+        Ok(resp.into_inner())
+    }
+
+    #[tokio::test]
+    async fn test_get_quorum_lowest_step() -> Result<()> {
+        let lighthouse = Lighthouse::new(LighthouseOpt {
+            bind: "[::]:0".to_string(),
+            join_timeout_ms: 100,
+            min_replicas: 1,
+            quorum_tick_ms: 100,
+            heartbeat_timeout_ms: 5000,
+        })
+        .await?;
+        let lighthouse_fut = tokio::spawn(lighthouse.clone().run());
+
+        let manager = Manager::new(
+            "rep_id".to_string(),
+            lighthouse.address(),
+            "localhost".to_string(),
+            "[::]:0".to_string(),
+            "store_addr".to_string(),
+            2,                          // world size
+            Duration::from_millis(100), // heartbeat interval
+            Duration::from_secs(10),    // connect timeout
+            0,                          // quorum retries
+        )
+        .await?;
+        let manager_fut = tokio::spawn(manager.clone().run());
+
+        // The (group rank, step) of the two workers, in the order that their
+        // requests reach the manager. The step of the replica group must not
+        // depend on which worker is last.
+        for workers in [[(0, 0), (1, 2)], [(0, 2), (1, 0)]] {
+            let (group_rank, step) = workers[0];
+            let first = tokio::spawn(quorum(manager.address(), group_rank, step));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while manager.state.lock().await.participants.is_empty() {
+                    assert!(!first.is_finished(), "the first quorum request failed");
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let (group_rank, step) = workers[1];
+            let last = quorum(manager.address(), group_rank, step).await?;
+            let first = first.await??;
+
+            // this is the only replica group so max_step is its step
+            assert_eq!(first.max_step, 0);
+            assert_eq!(last.max_step, 0);
+        }
+
+        manager_fut.abort();
+        lighthouse_fut.abort();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_commit_different_steps() -> Result<()> {
+        let lighthouse = Lighthouse::new(LighthouseOpt {
+            bind: "[::]:0".to_string(),
+            join_timeout_ms: 100,
+            min_replicas: 1,
+            quorum_tick_ms: 100,
+            heartbeat_timeout_ms: 5000,
+        })
+        .await?;
+        let lighthouse_fut = tokio::spawn(lighthouse.clone().run());
+
+        let manager = Manager::new(
+            "rep_id".to_string(),
+            lighthouse.address(),
+            "localhost".to_string(),
+            "[::]:0".to_string(),
+            "store_addr".to_string(),
+            2,                          // world size
+            Duration::from_millis(100), // heartbeat interval
+            Duration::from_secs(10),    // connect timeout
+            0,                          // quorum retries
+        )
+        .await?;
+        let manager_fut = tokio::spawn(manager.clone().run());
+
+        async fn should_commit(
+            addr: String,
+            group_rank: i64,
+            step: i64,
+        ) -> Result<ShouldCommitResponse> {
+            let mut client = manager_client_new(addr, Duration::from_secs(10)).await?;
+
+            let mut request = tonic::Request::new(ShouldCommitRequest {
+                group_rank,
+                step,
+                should_commit: true,
+            });
+            request.set_timeout(Duration::from_secs(10));
+            let resp = client.should_commit(request).await?;
+
+            Ok(resp.into_inner())
+        }
+
+        // both workers vote to commit, but not the same step
+        let fut_a = tokio::spawn(should_commit(manager.address(), 0, 2));
+        let fut_b = tokio::spawn(should_commit(manager.address(), 1, 0));
+        assert!(!fut_a.await??.should_commit);
+        assert!(!fut_b.await??.should_commit);
+
+        // the steps of the previous vote don't carry over
+        let fut_a = tokio::spawn(should_commit(manager.address(), 0, 2));
+        let fut_b = tokio::spawn(should_commit(manager.address(), 1, 2));
+        assert!(fut_a.await??.should_commit);
+        assert!(fut_b.await??.should_commit);
+
+        // A vote whose caller gave up, e.g. on a timeout, stays until the
+        // next decision: it counts as a vote, and its step fails that
+        // decision.
+        let stale = tokio::spawn(should_commit(manager.address(), 0, 3));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.state.lock().await.should_commit_count.contains(&0) {
+                assert!(!stale.is_finished(), "the vote ended before it was counted");
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        stale.abort();
+
+        // the vote of the other worker completes the decision
+        assert!(!should_commit(manager.address(), 1, 4).await?.should_commit);
+
+        // only that decision fails
+        let fut_a = tokio::spawn(should_commit(manager.address(), 0, 4));
+        let fut_b = tokio::spawn(should_commit(manager.address(), 1, 4));
+        assert!(fut_a.await??.should_commit);
+        assert!(fut_b.await??.should_commit);
+
+        manager_fut.abort();
+        lighthouse_fut.abort();
 
         Ok(())
     }

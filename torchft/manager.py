@@ -215,6 +215,10 @@ class Manager:
                 ``torch.set_seed`` you should set this to False.
             max_retries: the maximum number of consecutive should_commit failures to allow
                 before raising an exception. If None, will retry indefinitely.
+                This includes a replica group whose workers are at different
+                steps and that has no other replica group to recover from:
+                all of its commits fail, with a warning from the
+                ManagerServer for each one.
             quorum_retries: the number of times to retry the quorum before crashing
         """
         if not getattr(pg, "supports_reconfigure", False):
