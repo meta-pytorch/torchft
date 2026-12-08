@@ -7,9 +7,9 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Result;
+use tokio::time::Instant;
 
 pub struct ExponentialBackoff {
     pub initial_backoff: Duration,
@@ -34,11 +34,13 @@ where
         match f().await {
             Ok(v) => return Ok(v),
             Err(e) => {
-                if Instant::now() > deadline {
+                if Instant::now() >= deadline {
                     return Err(e);
                 }
                 let jitter = policy.max_jitter.mul_f64(rand::random::<f64>());
-                tokio::time::sleep(backoff + jitter).await;
+                // Never sleep past the deadline.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep((backoff + jitter).min(remaining)).await;
                 backoff = backoff.mul_f64(policy.factor);
                 if backoff > policy.max_backoff {
                     backoff = policy.max_backoff;
@@ -104,6 +106,36 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_backoff_does_not_sleep_past_timeout() -> Result<()> {
+        // Backoff grows 20ms, 40ms, 80ms, 160ms. Without clamping, the sleeps
+        // end at 300ms, which is past the 200ms timeout. The clock is paused,
+        // so the elapsed time is exact.
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let result: Result<()> = retry_backoff(
+            ExponentialBackoff {
+                initial_backoff: Duration::from_millis(20),
+                max_backoff: Duration::from_secs(10),
+                timeout,
+                factor: 2.0,
+                max_jitter: Duration::from_millis(0),
+            },
+            || Box::pin(async { Err(anyhow::anyhow!("test")) }),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_err());
+        assert!(
+            elapsed <= timeout,
+            "retry ran for {:?} with a {:?} timeout",
+            elapsed,
+            timeout
+        );
         Ok(())
     }
 }
