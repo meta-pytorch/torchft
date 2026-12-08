@@ -1580,7 +1580,7 @@ class ProcessGroupBaby(ProcessGroup):
             future_thread = self._future_thread
             assert future_thread is not None
 
-            future_thread.join(timeout=10.5)
+            future_thread.join(timeout=self._timeout)
             if future_thread.is_alive():
                 raise RuntimeError("future thread did not exit")
 
