@@ -121,6 +121,7 @@ class _TimeoutManager:
                 sys.exit(1)
                 # Needed becuase `sys.exit` is mocked in unit tests.
                 # If we don't return here, we don't break out of the loop.
+                # pyrefly: ignore [unreachable]
                 return
 
     def shutdown(self) -> None:
