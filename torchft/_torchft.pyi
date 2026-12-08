@@ -38,6 +38,7 @@ class QuorumResult:
     recover_src_replica_rank: Optional[int]
     recover_dst_replica_ranks: List[int]
     store_address: str
+    # -1 if no replica group in the quorum has all of its workers at one step.
     max_step: int
     max_replica_rank: Optional[int]
     max_world_size: int

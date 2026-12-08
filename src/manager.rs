@@ -50,6 +50,10 @@ use crate::torchftpb::manager_service_client::ManagerServiceClient;
 use crate::torchftpb::manager_service_server::ManagerService;
 use crate::torchftpb::manager_service_server::ManagerServiceServer;
 
+/// The step that a replica group reports when its workers are at different
+/// steps. It is below the step of every replica group whose workers agree.
+const NO_STEP: i64 = -1;
+
 // The replica_id string is of the form {replica_name}:{uuid} or just {uuid} (see torchft/manager.py)
 // We can parse the replica_id if it exists, otherwise we just use the uuid
 macro_rules! info_with_replica {
@@ -379,23 +383,19 @@ impl ManagerService for Arc<Manager> {
             if (state.participants.len() as u64) == self.world_size {
                 let mut member = member;
                 // The workers of a replica group can end up at different
-                // steps, e.g. if only some of them recovered. The replica
-                // group is only as far as its slowest worker, so report the
-                // lowest step. If another replica group is ahead of it, the
-                // whole replica group then recovers.
-                let min_step = state
-                    .participants
-                    .values()
-                    .map(|p| p.step)
-                    .min()
-                    .unwrap_or(member.step);
-                if state.participants.values().any(|p| p.step != min_step) {
+                // steps, e.g. if only some of them recovered. No other
+                // replica group can recover from it then, so it reports no
+                // step. That is below every step, so the whole replica group
+                // recovers from the replica groups at max_step, and none of
+                // them recovers from it.
+                let steps: HashSet<i64> = state.participants.values().map(|p| p.step).collect();
+                if steps.len() > 1 {
                     warn!(
-                        "[Replica {}] workers are at different steps, using the lowest step {}",
-                        self.replica_id, min_step
+                        "[Replica {}] workers are at different steps {:?}, reporting no step",
+                        self.replica_id, steps
                     );
+                    member.step = NO_STEP;
                 }
-                member.step = min_step;
                 member.reconfigure_handles = (0..self.world_size as i64)
                     .map(|rank| {
                         state.participants.get(&rank).map_or_else(String::new, |p| {
@@ -480,7 +480,7 @@ impl ManagerService for Arc<Manager> {
 
             if state.should_commit_count.len() == self.world_size as usize {
                 // The workers of a replica group must commit the same step,
-                // see the lowest step in quorum.
+                // see NO_STEP in quorum.
                 let same_step = state.should_commit_steps.len() == 1;
                 if !same_step {
                     warn!(
@@ -829,7 +829,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_quorum_lowest_step() -> Result<()> {
+    async fn test_get_quorum_different_steps() -> Result<()> {
         let lighthouse = Lighthouse::new(LighthouseOpt {
             bind: "[::]:0".to_string(),
             join_timeout_ms: 100,
@@ -855,9 +855,13 @@ mod tests {
         let manager_fut = tokio::spawn(manager.clone().run());
 
         // The (group rank, step) of the two workers, in the order that their
-        // requests reach the manager. The step of the replica group must not
-        // depend on which worker is last.
-        for workers in [[(0, 0), (1, 2)], [(0, 2), (1, 0)]] {
+        // requests reach the manager, and the step of the replica group. It
+        // must not depend on which worker is last.
+        for (workers, replica_step) in [
+            ([(0, 0), (1, 2)], NO_STEP),
+            ([(0, 2), (1, 0)], NO_STEP),
+            ([(0, 2), (1, 2)], 2),
+        ] {
             let (group_rank, step) = workers[0];
             let first = tokio::spawn(quorum(manager.address(), group_rank, step));
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -872,8 +876,8 @@ mod tests {
             let first = first.await??;
 
             // this is the only replica group so max_step is its step
-            assert_eq!(first.max_step, 0);
-            assert_eq!(last.max_step, 0);
+            assert_eq!(first.max_step, replica_step);
+            assert_eq!(last.max_step, replica_step);
         }
 
         manager_fut.abort();
@@ -1237,6 +1241,76 @@ mod tests {
         assert_eq!(results.replica_rank, 1);
         assert_eq!(results.recover_src_replica_rank, None);
         assert_eq!(results.recover_dst_replica_ranks, vec![2]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compute_quorum_results_no_step() -> Result<()> {
+        let member = |replica_id: &str, step: i64| QuorumMember {
+            replica_id: replica_id.to_string(),
+            address: format!("addr_{replica_id}"),
+            step,
+            world_size: 2,
+            ..Default::default()
+        };
+
+        // The workers of replica_0 are at different steps. It recovers from
+        // replica_1, also if that is at an older step, and nothing recovers
+        // from it.
+        let quorum = Quorum {
+            quorum_id: 1,
+            participants: vec![
+                member("replica_0", NO_STEP),
+                member("replica_1", 1),
+                member("replica_2", 0),
+            ],
+            created: None,
+        };
+        for group_rank in 0..2 {
+            let results = compute_quorum_results("replica_0", group_rank, &quorum, true)?;
+            assert_eq!(results.max_step, 1);
+            assert!(results.heal);
+            assert_eq!(results.recover_src_replica_rank, Some(1));
+            assert_eq!(results.max_replica_rank, None);
+            assert!(results.recover_dst_replica_ranks.is_empty());
+
+            let results = compute_quorum_results("replica_1", group_rank, &quorum, true)?;
+            assert!(!results.heal);
+            assert_eq!(results.recover_dst_replica_ranks, vec![0, 2]);
+        }
+
+        // The same on the first step, where each group rank recovers from its
+        // primary replica: replica_0 is never the primary.
+        let quorum = Quorum {
+            quorum_id: 1,
+            participants: vec![member("replica_0", NO_STEP), member("replica_1", 0)],
+            created: None,
+        };
+        for group_rank in 0..2 {
+            let results = compute_quorum_results("replica_0", group_rank, &quorum, true)?;
+            assert_eq!(results.max_step, 0);
+            assert!(results.heal);
+            assert_eq!(results.recover_src_replica_rank, Some(1));
+            assert!(results.recover_dst_replica_ranks.is_empty());
+
+            let results = compute_quorum_results("replica_1", group_rank, &quorum, true)?;
+            assert!(!results.heal);
+            assert_eq!(results.recover_dst_replica_ranks, vec![0]);
+        }
+
+        // No replica group has a step: there is nothing to recover from.
+        let quorum = Quorum {
+            quorum_id: 1,
+            participants: vec![member("replica_0", NO_STEP), member("replica_1", NO_STEP)],
+            created: None,
+        };
+        for replica_id in ["replica_0", "replica_1"] {
+            let results = compute_quorum_results(replica_id, 0, &quorum, true)?;
+            assert_eq!(results.max_step, NO_STEP);
+            assert!(!results.heal);
+            assert!(results.recover_dst_replica_ranks.is_empty());
+        }
 
         Ok(())
     }
