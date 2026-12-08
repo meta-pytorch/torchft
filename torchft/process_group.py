@@ -1682,6 +1682,7 @@ class ProcessGroupBaby(ProcessGroup):
                 if cmd == "func":
                     op_id: int
                     op_id, func_name, args, kwargs, stream_device, stream_id, event = (
+                        # pyrefly: ignore [invalid-cast]
                         cast(
                             Tuple[
                                 int,
@@ -1724,6 +1725,7 @@ class ProcessGroupBaby(ProcessGroup):
                         )
 
                 elif cmd == "wait":
+                    # pyrefly: ignore [invalid-cast]
                     op_id, timeout = cast(tuple[int, timedelta], op[1:])
 
                     metadata = work[op_id]
