@@ -160,8 +160,14 @@ def _cast_tensor(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         f"can only cast standard tensors not {type(tensor)}"
     )
     storage = tensor.untyped_storage()
-    ret = torch.tensor(storage, dtype=dtype, device=tensor.device)
-    assert ret.untyped_storage() is storage, "storage should be the same"
+    # set_ rather than torch.tensor(storage): some devices (AWS Neuron) cannot
+    # build a tensor from a storage object.
+    ret = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(storage)
+    if dtype != torch.uint8:
+        ret = ret.view(dtype)
+    assert ret.untyped_storage().data_ptr() == storage.data_ptr(), (
+        "storage should be the same"
+    )
     return ret
 
 
