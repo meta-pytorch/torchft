@@ -46,6 +46,11 @@ class _Fault:
         # Called with the reading endpoint and the read's size for every read:
         # return "hang" to never complete, or raise to fail the read.
         self.on_read: Optional[Callable[[Any, int], Optional[str]]] = None
+        # Raised by close (a backend that cannot cancel a pending transfer).
+        self.close_error: Optional[Exception] = None
+        # Payload limit of new endpoints; 0 means no notification support.
+        self.notification_size = 4096
+        self.registrations = 0
 
 
 _FAULT = _Fault()
@@ -154,6 +159,7 @@ class _FakeTransport(_transport_base()):  # pyrefly: ignore [invalid-inheritance
 
     def __init__(self, device: Any = None, **options: Any) -> None:
         super().__init__(device)
+        self.notification_size: int = _FAULT.notification_size
         self.options = options
         self._peer = f"fake-{next(_IDS)}"
         self.closed = False
@@ -188,10 +194,11 @@ class _FakeTransport(_transport_base()):  # pyrefly: ignore [invalid-inheritance
         return bool(self.peers)
 
     def max_notification_size(self) -> int:
-        return 4096
+        return self.notification_size
 
     def register_memory(self, tensor: torch.Tensor, *, timeout: Any = None) -> _Memory:
         memory = _Memory(self, tensor)
+        _FAULT.registrations += 1
         self.memories[memory.key] = memory
         return memory
 
@@ -257,6 +264,8 @@ class _FakeTransport(_transport_base()):  # pyrefly: ignore [invalid-inheritance
         return [Notification(peer, payload) for peer, payload in out]
 
     def close(self, *, timeout: Optional[float] = None) -> None:
+        if _FAULT.close_error is not None and self.pending:
+            raise _FAULT.close_error
         # Cancel pending transfers, as a real backend does on close.
         for work in self.pending:
             work.finish()
@@ -318,11 +327,11 @@ class DistTransportFakeTest(TestCase):
         register_transport("fake", _FakeTransport, replace=True)
 
     def setUp(self) -> None:
-        _FAULT.on_read = None
+        _FAULT.__init__()
         self.transports: list[Any] = []
 
     def tearDown(self) -> None:
-        _FAULT.on_read = None
+        _FAULT.__init__()
         for t in self.transports:
             t.shutdown(wait=False)
         if dist.is_initialized():
@@ -510,20 +519,63 @@ class DistTransportFakeTest(TestCase):
                 0, source.metadata(), 3, timedelta(milliseconds=50)
             )
 
-    def test_step_mismatch_fails_both_sides(self) -> None:
-        source, receiver = self.new(), self.new()
-        metadata = source.metadata()
+    def test_straggler_does_not_fail_another_heal(self) -> None:
+        source, straggler, reader = self.new(), self.new(), self.new()
+        metadata, sd = source.metadata(), {"x": torch.ones(2)}
         with ThreadPoolExecutor(1) as pool:
             send = pool.submit(
-                source.send_checkpoint,
-                [1],
-                5,
-                {"x": torch.ones(2)},
-                timedelta(seconds=10),
+                source.send_checkpoint, [1], 5, sd, timedelta(seconds=10)
             )
-            with self.assertRaisesRegex(RuntimeError, "step 5, expected 4"):
-                receiver.recv_checkpoint(0, metadata, 4, timedelta(seconds=10))
-            with self.assertRaisesRegex(RuntimeError, "failed on readers"):
+            # A reader of an earlier step finds the source at step 5 and gives
+            # up without reporting.
+            with self.assertRaisesRegex(RuntimeError, "at step 5, expected 4"):
+                straggler.recv_checkpoint(0, metadata, 4, timedelta(seconds=10))
+            got = reader.recv_checkpoint(0, metadata, 5, timedelta(seconds=10))
+            self.assertIsNone(send.exception())
+        torch.testing.assert_close(got["x"], sd["x"])
+
+    def _inject(self, source: Any, payloads: list[bytes]) -> None:
+        """Send ``payloads`` to ``source`` from one new peer."""
+        peer = _FakeTransport()
+        peer.connect(source._transport.bind())
+        for payload in payloads:
+            peer.send_notification(source._transport.peer_id, payload)
+
+    def test_retry_ignores_reports_of_earlier_attempt(self) -> None:
+        from torchft.checkpointing.dist_transport import _notification
+
+        source, sd = self.new(), {"x": torch.ones(2)}
+        # Attempt 1 of step 1 gets no reader.
+        with self.assertRaises(TimeoutError):
+            source.send_checkpoint([1], 1, sd, timedelta(seconds=0.2))
+        stale = source._generation
+        # Its reader reports late, during the retry of step 1: not counted.
+        self._inject(source, [_notification("done", 1, stale)])
+        with self.assertRaisesRegex(TimeoutError, "1 of 1 readers"):
+            source.send_checkpoint([1], 1, sd, timedelta(seconds=0.3))
+        self._inject(source, [_notification("failed", 1, stale, "late")])
+        receiver = self.new()
+        error, (got,) = _send_recv(source, [receiver], sd, step=1)
+        self.assertIsNone(error)
+
+    def test_reader_counted_once(self) -> None:
+        from torchft.checkpointing.dist_transport import _notification
+
+        source, sd = self.new(), {"x": torch.ones(2)}
+        generation = source._generation + 1
+        with ThreadPoolExecutor(1) as pool:
+            send = pool.submit(
+                source.send_checkpoint, [1, 2], 1, sd, timedelta(seconds=0.5)
+            )
+            time.sleep(0.1)
+            self._inject(
+                source,
+                [
+                    _notification("done", 1, generation),
+                    _notification("failed", 1, generation),
+                ],
+            )
+            with self.assertRaisesRegex(TimeoutError, "1 of 2 readers"):
                 send.result()
 
     def test_dropped_storage_is_unregistered(self) -> None:
@@ -546,12 +598,23 @@ class DistTransportFakeTest(TestCase):
         good = {
             "version": _VERSION,
             "step": 1,
+            "generation": 7,
             "skeleton": [0],
             "leaves": [("tensor", meta)],
             "storages": [(8, b"d")],
         }
-        _check_header(good, 1)
+        _check_header(good, 1, 7)
+        no_skeleton = dict(good)
+        del no_skeleton["skeleton"]
         bad = [
+            no_skeleton,
+            {**good, "generation": 6},
+            {**good, "leaves": [("tensor", ([2, 1], torch.float32, 0, [1], 0))]},
+            {**good, "leaves": [("tensor", ([-2], torch.float32, 0, [1], 0))]},
+            {**good, "leaves": [("tensor", ([2], torch.float32, 0, [-1], 0))]},
+            {**good, "leaves": [("tensor", ([2], torch.float32, -1, [1], 0))]},
+            {**good, "leaves": [("tensor", ([2], torch.float32, 1, [1], 0))]},
+            {**good, "leaves": [("tensor", ([3], torch.float32, 0, [1], 0))]},
             "not a dict",
             {**good, "version": 99},
             {**good, "step": 2},
@@ -563,7 +626,75 @@ class DistTransportFakeTest(TestCase):
         ]
         for header in bad:
             with self.assertRaises(ValueError, msg=str(header)):
-                _check_header(header, 1)
+                _check_header(header, 1, 7)
+
+    def test_header_length_is_bounded(self) -> None:
+        source, receiver = self.new(), self.new(max_header_bytes=16)
+        error, (got,) = _send_recv(source, [receiver], {"x": torch.ones(2)})
+        self.assertIsInstance(got, ValueError)
+        self.assertIn("header length", str(got))
+        self.assertIsInstance(error, RuntimeError)
+
+    def test_needs_notifications(self) -> None:
+        _FAULT.notification_size = 0
+        with self.assertRaisesRegex(ValueError, "notifications"):
+            _new()
+
+    def test_mailbox_polls_reuse_one_registration(self) -> None:
+        source, receiver = self.new(), self.new()
+        metadata, sd = source.metadata(), {"x": torch.ones(2)}
+        with ThreadPoolExecutor(1) as pool:
+            recv = pool.submit(
+                receiver.recv_checkpoint, 0, metadata, 1, timedelta(seconds=10)
+            )
+            time.sleep(0.3)  # ~30 polls before the source publishes
+            before = _FAULT.registrations
+            source.send_checkpoint([1], 1, sd, timedelta(seconds=10))
+            recv.result()
+        # Source storage and header, receiver header and destination.
+        self.assertLessEqual(_FAULT.registrations - before, 4)
+
+    def test_retired_inplace_destination_is_released(self) -> None:
+        dst = {"x": torch.zeros(2)}
+        source, receiver = self.new(), self.new(lambda: dst)
+        sd = {"x": torch.ones(2)}
+        self.assertIsNone(_send_recv(source, [receiver], sd)[0])
+        old = next(iter(receiver._inplace_registrations.values()))[1]
+        dst["x"] = torch.zeros(2)  # the model got new storage
+        self.assertIsNone(_send_recv(source, [receiver], sd, step=2)[0])
+        self.assertFalse(old.live)
+        self.assertEqual(len(receiver._inplace_registrations), 1)
+
+    def test_shutdown_during_receive_does_not_reopen(self) -> None:
+        sd = {"big": torch.ones(1 << 16)}
+        _FAULT.on_read = lambda t, n: "hang" if n == sd["big"].nbytes else None
+        source, receiver = self.new(), self.new()
+        metadata, opens = source.metadata(), receiver._opens
+        with ThreadPoolExecutor(2) as pool:
+            pool.submit(source.send_checkpoint, [1], 1, sd, timedelta(seconds=2))
+            recv = pool.submit(
+                receiver.recv_checkpoint, 0, metadata, 1, timedelta(seconds=2)
+            )
+            time.sleep(0.3)
+            receiver.shutdown(wait=False)
+            self.assertIsNotNone(recv.exception())
+        self.assertEqual(receiver._opens, opens)
+        with self.assertRaisesRegex(RuntimeError, "shut down"):
+            receiver.metadata()
+
+    def test_failed_close_makes_transport_unusable(self) -> None:
+        sd = {"big": torch.ones(1 << 16)}
+        _FAULT.on_read = lambda t, n: "hang" if n == sd["big"].nbytes else None
+        _FAULT.close_error = RuntimeError("cannot cancel")
+        source, receiver = self.new(), self.new()
+        old = receiver._transport
+        error, (got,) = _send_recv(source, [receiver], sd, recv_timeout=0.5)
+        self.assertIsInstance(got, TimeoutError)
+        # The endpoint whose DMA may be pending is kept, not replaced.
+        self.assertEqual(receiver._abandoned, [old])
+        with self.assertRaisesRegex(RuntimeError, "unusable"):
+            receiver.metadata()
+        _FAULT.close_error = None
 
     def test_shutdown_closes(self) -> None:
         t = _new()
