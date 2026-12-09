@@ -50,6 +50,10 @@ use crate::torchftpb::manager_service_client::ManagerServiceClient;
 use crate::torchftpb::manager_service_server::ManagerService;
 use crate::torchftpb::manager_service_server::ManagerServiceServer;
 
+/// The step that a replica group reports when its workers are at different
+/// steps. It is below the step of every replica group whose workers agree.
+const NO_STEP: i64 = -1;
+
 // The replica_id string is of the form {replica_name}:{uuid} or just {uuid} (see torchft/manager.py)
 // We can parse the replica_id if it exists, otherwise we just use the uuid
 macro_rules! info_with_replica {
@@ -73,6 +77,7 @@ struct ManagerState {
     should_commit_channel: broadcast::Sender<bool>,
     should_commit_failures: HashSet<i64>,
     should_commit_count: HashSet<i64>,
+    should_commit_steps: HashSet<i64>,
 
     lighthouse_client: LighthouseServiceClient<Channel>,
 }
@@ -151,6 +156,7 @@ impl Manager {
                 should_commit_channel: should_commit_tx,
                 should_commit_count: HashSet::new(),
                 should_commit_failures: HashSet::new(),
+                should_commit_steps: HashSet::new(),
 
                 lighthouse_client: client,
             }),
@@ -371,12 +377,25 @@ impl ManagerService for Arc<Manager> {
                 commit_failures: req.commit_failures,
                 reconfigure_handles: vec![req.reconfigure_handle.clone()],
             };
-            // TODO check step
             state.participants.insert(group_rank, member.clone());
             let rx = state.channel.subscribe();
 
             if (state.participants.len() as u64) == self.world_size {
                 let mut member = member;
+                // The workers of a replica group can end up at different
+                // steps, e.g. if only some of them recovered. No other
+                // replica group can recover from it then, so it reports no
+                // step. That is below every step, so the whole replica group
+                // recovers from the replica groups at max_step, and none of
+                // them recovers from it.
+                let steps: HashSet<i64> = state.participants.values().map(|p| p.step).collect();
+                if steps.len() > 1 {
+                    warn!(
+                        "[Replica {}] workers are at different steps {:?}, reporting no step",
+                        self.replica_id, steps
+                    );
+                    member.step = NO_STEP;
+                }
                 member.reconfigure_handles = (0..self.world_size as i64)
                     .map(|rank| {
                         state.participants.get(&rank).map_or_else(String::new, |p| {
@@ -443,8 +462,6 @@ impl ManagerService for Arc<Manager> {
             req.should_commit
         );
 
-        // TODO: check step count
-
         let mut rx = {
             let mut state = self.state.lock().await;
 
@@ -452,11 +469,26 @@ impl ManagerService for Arc<Manager> {
                 state.should_commit_failures.insert(group_rank);
             }
             state.should_commit_count.insert(group_rank);
+            // A set of the step values, not keyed by group rank. A vote whose
+            // caller timed out stays here until the next decision, like in
+            // should_commit_count, and fails that decision if the step
+            // changed since. This fails safe: a stale step can only turn a
+            // yes into a no.
+            state.should_commit_steps.insert(req.step);
 
             let rx = state.should_commit_channel.subscribe();
 
             if state.should_commit_count.len() == self.world_size as usize {
-                let decision = state.should_commit_failures.len() == 0;
+                // The workers of a replica group must commit the same step,
+                // see NO_STEP in quorum.
+                let same_step = state.should_commit_steps.len() == 1;
+                if !same_step {
+                    warn!(
+                        "[Replica {}] workers voted to commit different steps {:?}",
+                        self.replica_id, state.should_commit_steps
+                    );
+                }
+                let decision = state.should_commit_failures.len() == 0 && same_step;
                 info_with_replica!(
                     self.replica_id,
                     "should_commit completed should_commit={}",
@@ -471,6 +503,7 @@ impl ManagerService for Arc<Manager> {
                 // reset state
                 state.should_commit_count.clear();
                 state.should_commit_failures.clear();
+                state.should_commit_steps.clear();
                 let (should_commit_tx, _) = broadcast::channel(16);
                 state.should_commit_channel = should_commit_tx;
             }
@@ -524,10 +557,15 @@ fn compute_quorum_results(
 
     let step = participants[replica_rank].step;
 
-    // Compute the details for workers at max step.
+    // Compute the details for workers at max step. A replica group with no
+    // step (NO_STEP) doesn't participate: its workers are at different steps.
+    // So when no replica group has a step, no replica group participates.
     let max_step = participants.iter().map(|p| p.step).max().unwrap();
-    let max_participants: Vec<&QuorumMember> =
-        participants.iter().filter(|p| p.step == max_step).collect();
+    let max_participants: Vec<&QuorumMember> = if max_step == NO_STEP {
+        Vec::new()
+    } else {
+        participants.iter().filter(|p| p.step == max_step).collect()
+    };
     let max_replica_rank = max_participants.iter().enumerate().find_map(|(i, p)| {
         if p.replica_id == replica_id {
             Some(i as i64)
@@ -538,8 +576,11 @@ fn compute_quorum_results(
 
     // The primary TCPStore to use for this rank.
     // There is one TCPStore per replica.
-    let primary_replica_rank = group_rank as usize % max_participants.len();
-    let primary = max_participants[primary_replica_rank];
+    let primary = if max_participants.is_empty() {
+        &participants[group_rank as usize % participants.len()]
+    } else {
+        max_participants[group_rank as usize % max_participants.len()]
+    };
 
     // Compute recovery assignments
 
@@ -773,6 +814,166 @@ mod tests {
         assert_eq!(resp.heal, false);
         assert_eq!(resp.commit_failures, 3);
         assert_eq!(resp.reconfigure_handles, vec!["handle".to_string()]);
+
+        Ok(())
+    }
+
+    async fn quorum(addr: String, group_rank: i64, step: i64) -> Result<ManagerQuorumResponse> {
+        let mut client = manager_client_new(addr, Duration::from_secs(10)).await?;
+
+        let mut request = tonic::Request::new(ManagerQuorumRequest {
+            group_rank,
+            step,
+            checkpoint_metadata: "addr".to_string(),
+            shrink_only: false,
+            init_sync: false,
+            commit_failures: 0,
+            reconfigure_handle: "handle".to_string(),
+        });
+        request.set_timeout(Duration::from_secs(10));
+        let resp = client.quorum(request).await?;
+
+        Ok(resp.into_inner())
+    }
+
+    #[tokio::test]
+    async fn test_get_quorum_different_steps() -> Result<()> {
+        let lighthouse = Lighthouse::new(LighthouseOpt {
+            bind: "[::]:0".to_string(),
+            join_timeout_ms: 100,
+            min_replicas: 1,
+            quorum_tick_ms: 100,
+            heartbeat_timeout_ms: 5000,
+        })
+        .await?;
+        let lighthouse_fut = tokio::spawn(lighthouse.clone().run());
+
+        let manager = Manager::new(
+            "rep_id".to_string(),
+            lighthouse.address(),
+            "localhost".to_string(),
+            "[::]:0".to_string(),
+            "store_addr".to_string(),
+            2,                          // world size
+            Duration::from_millis(100), // heartbeat interval
+            Duration::from_secs(10),    // connect timeout
+            0,                          // quorum retries
+        )
+        .await?;
+        let manager_fut = tokio::spawn(manager.clone().run());
+
+        // The (group rank, step) of the two workers, in the order that their
+        // requests reach the manager, and the step of the replica group. It
+        // must not depend on which worker is last.
+        for (workers, replica_step) in [
+            ([(0, 0), (1, 2)], NO_STEP),
+            ([(0, 2), (1, 0)], NO_STEP),
+            ([(0, 2), (1, 2)], 2),
+        ] {
+            let (group_rank, step) = workers[0];
+            let first = tokio::spawn(quorum(manager.address(), group_rank, step));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while manager.state.lock().await.participants.is_empty() {
+                    assert!(!first.is_finished(), "the first quorum request failed");
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            let (group_rank, step) = workers[1];
+            let last = quorum(manager.address(), group_rank, step).await?;
+            let first = first.await??;
+
+            // this is the only replica group so max_step is its step
+            assert_eq!(first.max_step, replica_step);
+            assert_eq!(last.max_step, replica_step);
+        }
+
+        manager_fut.abort();
+        lighthouse_fut.abort();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_should_commit_different_steps() -> Result<()> {
+        let lighthouse = Lighthouse::new(LighthouseOpt {
+            bind: "[::]:0".to_string(),
+            join_timeout_ms: 100,
+            min_replicas: 1,
+            quorum_tick_ms: 100,
+            heartbeat_timeout_ms: 5000,
+        })
+        .await?;
+        let lighthouse_fut = tokio::spawn(lighthouse.clone().run());
+
+        let manager = Manager::new(
+            "rep_id".to_string(),
+            lighthouse.address(),
+            "localhost".to_string(),
+            "[::]:0".to_string(),
+            "store_addr".to_string(),
+            2,                          // world size
+            Duration::from_millis(100), // heartbeat interval
+            Duration::from_secs(10),    // connect timeout
+            0,                          // quorum retries
+        )
+        .await?;
+        let manager_fut = tokio::spawn(manager.clone().run());
+
+        async fn should_commit(
+            addr: String,
+            group_rank: i64,
+            step: i64,
+        ) -> Result<ShouldCommitResponse> {
+            let mut client = manager_client_new(addr, Duration::from_secs(10)).await?;
+
+            let mut request = tonic::Request::new(ShouldCommitRequest {
+                group_rank,
+                step,
+                should_commit: true,
+            });
+            request.set_timeout(Duration::from_secs(10));
+            let resp = client.should_commit(request).await?;
+
+            Ok(resp.into_inner())
+        }
+
+        // both workers vote to commit, but not the same step
+        let fut_a = tokio::spawn(should_commit(manager.address(), 0, 2));
+        let fut_b = tokio::spawn(should_commit(manager.address(), 1, 0));
+        assert!(!fut_a.await??.should_commit);
+        assert!(!fut_b.await??.should_commit);
+
+        // the steps of the previous vote don't carry over
+        let fut_a = tokio::spawn(should_commit(manager.address(), 0, 2));
+        let fut_b = tokio::spawn(should_commit(manager.address(), 1, 2));
+        assert!(fut_a.await??.should_commit);
+        assert!(fut_b.await??.should_commit);
+
+        // A vote whose caller gave up, e.g. on a timeout, stays until the
+        // next decision: it counts as a vote, and its step fails that
+        // decision.
+        let stale = tokio::spawn(should_commit(manager.address(), 0, 3));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.state.lock().await.should_commit_count.contains(&0) {
+                assert!(!stale.is_finished(), "the vote ended before it was counted");
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        stale.abort();
+
+        // the vote of the other worker completes the decision
+        assert!(!should_commit(manager.address(), 1, 4).await?.should_commit);
+
+        // only that decision fails
+        let fut_a = tokio::spawn(should_commit(manager.address(), 0, 4));
+        let fut_b = tokio::spawn(should_commit(manager.address(), 1, 4));
+        assert!(fut_a.await??.should_commit);
+        assert!(fut_b.await??.should_commit);
+
+        manager_fut.abort();
+        lighthouse_fut.abort();
 
         Ok(())
     }
@@ -1048,6 +1249,93 @@ mod tests {
         assert_eq!(results.replica_rank, 1);
         assert_eq!(results.recover_src_replica_rank, None);
         assert_eq!(results.recover_dst_replica_ranks, vec![2]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compute_quorum_results_no_step() -> Result<()> {
+        let member = |replica_id: &str, step: i64| QuorumMember {
+            replica_id: replica_id.to_string(),
+            address: format!("addr_{replica_id}"),
+            store_address: format!("store_{replica_id}"),
+            step,
+            world_size: 2,
+            ..Default::default()
+        };
+
+        // The workers of replica_0 are at different steps. It recovers from
+        // replica_1, also if that is at an older step, and nothing recovers
+        // from it.
+        let quorum = Quorum {
+            quorum_id: 1,
+            participants: vec![
+                member("replica_0", NO_STEP),
+                member("replica_1", 1),
+                member("replica_2", 0),
+            ],
+            created: None,
+        };
+        for group_rank in 0..2 {
+            let results = compute_quorum_results("replica_0", group_rank, &quorum, true)?;
+            assert_eq!(results.max_step, 1);
+            assert!(results.heal);
+            assert_eq!(results.recover_src_replica_rank, Some(1));
+            assert_eq!(results.max_replica_rank, None);
+            assert!(results.recover_dst_replica_ranks.is_empty());
+
+            let results = compute_quorum_results("replica_1", group_rank, &quorum, true)?;
+            assert!(!results.heal);
+            assert_eq!(results.recover_dst_replica_ranks, vec![0, 2]);
+            assert_eq!(results.max_replica_rank, Some(0));
+            assert_eq!(results.max_world_size, 1);
+        }
+
+        // The same on the first step, where each group rank recovers from its
+        // primary replica: replica_0 is never the primary.
+        let quorum = Quorum {
+            quorum_id: 1,
+            participants: vec![member("replica_0", NO_STEP), member("replica_1", 0)],
+            created: None,
+        };
+        for group_rank in 0..2 {
+            let results = compute_quorum_results("replica_0", group_rank, &quorum, true)?;
+            assert_eq!(results.max_step, 0);
+            assert!(results.heal);
+            assert_eq!(results.recover_src_replica_rank, Some(1));
+            assert!(results.recover_dst_replica_ranks.is_empty());
+
+            let results = compute_quorum_results("replica_1", group_rank, &quorum, true)?;
+            assert!(!results.heal);
+            assert_eq!(results.recover_dst_replica_ranks, vec![0]);
+        }
+
+        // No replica group has a step: there is nothing to recover from, and
+        // no replica group participates.
+        let quorum = Quorum {
+            quorum_id: 1,
+            participants: vec![member("replica_0", NO_STEP), member("replica_1", NO_STEP)],
+            created: None,
+        };
+        for init_sync in [true, false] {
+            for group_rank in 0..2 {
+                for replica_id in ["replica_0", "replica_1"] {
+                    let results =
+                        compute_quorum_results(replica_id, group_rank, &quorum, init_sync)?;
+                    assert_eq!(results.max_step, NO_STEP);
+                    assert!(!results.heal);
+                    assert_eq!(results.recover_src_replica_rank, None);
+                    assert!(results.recover_dst_replica_ranks.is_empty());
+                    assert_eq!(results.max_replica_rank, None);
+                    assert_eq!(results.max_world_size, 0);
+                    assert_eq!(results.replica_world_size, 2);
+                    assert_eq!(
+                        results.store_address,
+                        format!("store_replica_{}", group_rank % 2)
+                    );
+                }
+            }
+        }
 
         Ok(())
     }

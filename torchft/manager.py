@@ -215,6 +215,10 @@ class Manager:
                 ``torch.set_seed`` you should set this to False.
             max_retries: the maximum number of consecutive should_commit failures to allow
                 before raising an exception. If None, will retry indefinitely.
+                This includes a quorum in which no replica group has all of
+                its workers at one step to recover from: no replica group
+                participates and all commits fail, with an error on each
+                worker and a warning from the ManagerServer for each one.
             quorum_retries: the number of times to retry the quorum before crashing
         """
         if not getattr(pg, "supports_reconfigure", False):
@@ -442,6 +446,11 @@ class Manager:
 
         self.wait_quorum()
         num_participants: int = self.num_participants()
+        if num_participants == 0:
+            # No replica group participates in this quorum, e.g. if no replica
+            # group has a step. That is the same on every worker, so they all
+            # skip the allreduce.
+            return _DummyWork(tensor)
 
         if not self.is_participating():
             tensor.zero_()
@@ -712,6 +721,20 @@ class Manager:
             ):
                 self._participating_replica_rank = None
 
+        if max_step < 0:
+            # No replica group has all of its workers at one step, see NO_STEP
+            # in manager.rs, so there is no state to train on or recover from.
+            # Nothing participates and the step fails: should_commit votes no
+            # and raises after max_retries.
+            self._participating_replica_rank = None
+            self._participating_replica_world_size = 0
+            self.report_error(
+                RuntimeError(
+                    f"no replica group has all of its workers at one step "
+                    f"({max_step=}), this worker is at step {self._step}"
+                )
+            )
+
         if quorum_id != self._quorum_id:
             self.quorum_logger.info(
                 "",
@@ -766,6 +789,21 @@ class Manager:
                         self._logger.info(
                             f"peers need recovery from us {quorum.recover_dst_replica_ranks}"
                         )
+                        # The checkpoint is sent as the state of max_step, so
+                        # this worker must be at max_step. The workers of a
+                        # replica group can be at different steps, e.g. if
+                        # only some of them recovered.
+                        #
+                        # As for any send that fails, the peer only sees its
+                        # fetch time out. Its timeout is the timeout of the
+                        # commit vote, so the commit vote of another worker in
+                        # the peer's replica group can time out first, with a
+                        # TimeoutError.
+                        if self._step != max_step:
+                            raise RuntimeError(
+                                f"not sending the checkpoint for {max_step=}, "
+                                f"this worker is at step {self._step}"
+                            )
                         with torch.profiler.record_function(
                             "torchft::manager::_checkpoint_transport::send_checkpoint"
                         ):
@@ -782,6 +820,15 @@ class Manager:
                         self._logger.info(
                             f"healing required, fetching checkpoint metadata from {recover_src_manager_address=} {max_step=}"
                         )
+                        if max_step < self._step:
+                            # e.g. the workers of this replica group were at
+                            # different steps, see NO_STEP in manager.rs. The
+                            # steps after max_step are lost, so this is an
+                            # error and not a warning.
+                            self._logger.error(
+                                f"recovering to an older step {max_step=}, "
+                                f"this worker is at step {self._step}"
+                            )
                         primary_client = ManagerClient(
                             recover_src_manager_address,
                             connect_timeout=self._connect_timeout,
@@ -1091,6 +1138,9 @@ class _ManagerLogger:
 
     def warn(self, msg: str) -> None:
         self._logger.warn(f"{self.prefix()} {msg}")
+
+    def error(self, msg: str) -> None:
+        self._logger.error(f"{self.prefix()} {msg}")
 
     def exception(self, msg: str) -> None:
         self._logger.exception(f"{self.prefix()} {msg}")

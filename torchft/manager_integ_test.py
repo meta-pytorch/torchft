@@ -28,6 +28,7 @@ from typing import (
     TypeVar,
 )
 from unittest import TestCase
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -35,6 +36,7 @@ from parameterized import parameterized
 from torch import nn, optim
 from torch._dynamo.utils import timed
 from torchft._torchft import LighthouseServer
+from torchft.checkpointing import HTTPTransport
 from torchft.ddp import DistributedDataParallel
 from torchft.local_sgd import DiLoCo, LocalSGD
 from torchft.manager import Manager
@@ -42,6 +44,7 @@ from torchft.optim import OptimizerWrapper
 from torchft.process_group import (
     FakeProcessGroupWrapper,
     ProcessGroupBabyNCCL,
+    ProcessGroupDummy,
     ProcessGroupGloo,
 )
 
@@ -294,7 +297,9 @@ def ddp_train_loop(
         pg: dist.ProcessGroup
         native_store = train_loop_args.get("native_store")
         if native_store is None:
-            pg = ProcessGroupGloo()
+            pg = ProcessGroupGloo(
+                timeout=train_loop_args.get("pg_timeout", timedelta(seconds=60))
+            )
         else:
             # Independent connections are needed for concurrent Store waits.
             native_store = dist.TCPStore(
@@ -356,6 +361,62 @@ def ddp_train_loop(
 
         # return state_dict so we can check consistency
         return state_dict()
+
+
+class CountingWorker:
+    """
+    A worker without a model. Its state is the number of steps that it
+    committed. That is the step of its manager, unless the worker recovered
+    from the state of another step.
+    """
+
+    def __init__(
+        self,
+        replica_id: int,
+        rank: int,
+        world_size: int,
+        store_port: int,
+        lighthouse_address: str,
+        use_async_quorum: bool,
+    ) -> None:
+        self.commits = 0
+        self.manager = Manager(
+            pg=ProcessGroupDummy(0, 1),
+            min_replica_size=1,
+            load_state_dict=self._load_state_dict,
+            state_dict=self._state_dict,
+            replica_id=str(replica_id),
+            store_addr="localhost",
+            store_port=store_port,
+            rank=rank,
+            world_size=world_size,
+            lighthouse_addr=lighthouse_address,
+            use_async_quorum=use_async_quorum,
+            # A fetch from a rank that doesn't send its checkpoint fails after
+            # the timeout of the transport. That must be before the commit
+            # vote of the other rank of the replica group times out.
+            timeout=timedelta(seconds=30),
+            checkpoint_transport=HTTPTransport(
+                timeout=timedelta(seconds=5), num_chunks=0
+            ),
+        )
+
+    def _load_state_dict(self, state_dict: Dict[str, int]) -> None:
+        self.commits = state_dict["commits"]
+
+    def _state_dict(self) -> Dict[str, int]:
+        return {"commits": self.commits}
+
+    def step(self, quorums: threading.Barrier, error: bool = False) -> None:
+        self.manager.start_quorum()
+        # This stands in for the collectives of a step: no rank votes to
+        # commit before all ranks have their quorum and finished recovering.
+        self.manager.wait_quorum()
+        quorums.wait(timeout=60)
+        if error:
+            self.manager.report_error(RuntimeError("injected error"))
+        if self.manager.should_commit():
+            self.commits += 1
 
 
 class ManagerIntegTest(TestCase):
@@ -554,6 +615,205 @@ class ManagerIntegTest(TestCase):
 
         for state_dict in state_dicts:
             torch.testing.assert_close(state_dict, state_dicts[0])
+
+    @parameterized.expand(
+        [
+            ("async_quorum", True),
+            ("sync_quorum", False),
+        ]
+    )
+    def test_ddp_recovery_multi_rank_recv_failure(
+        self, name: str, use_async_quorum: bool
+    ) -> None:
+        """
+        End to end check that a replica group never commits with its ranks at
+        different steps. Without the step checks of the ManagerServer this
+        only fails when the healed rank requests the next quorum last, which
+        is a race. The checks that don't depend on that order are
+        test_get_quorum_different_steps and test_should_commit_different_steps
+        in src/manager.rs.
+        """
+        lighthouse = LighthouseServer(
+            bind="[::]:0",
+            min_replicas=2,
+        )
+        self.addCleanup(lighthouse.shutdown)
+        num_replicas = 2
+        world_size = 2
+        futures = []
+
+        event_injectors = [
+            EventInjector(),
+            EventInjector().fail_at(0, 2).fail_at(1, 2),
+        ]
+
+        # Fail the first checkpoint that the restarted replica group fetches,
+        # so only one of its two ranks can heal. The checkpoints fetched for
+        # init_sync are at step 0.
+        recv_checkpoint = HTTPTransport.recv_checkpoint
+        recv_lock = threading.Lock()
+        recv_failures = []
+
+        def recv_checkpoint_fail_once(
+            self: HTTPTransport[object],
+            src_rank: int,
+            metadata: str,
+            step: int,
+            timeout: timedelta,
+        ) -> object:
+            with recv_lock:
+                fail = step > 0 and len(recv_failures) == 0
+                if fail:
+                    recv_failures.append(step)
+            if fail:
+                raise RuntimeError("injected recv_checkpoint failure")
+            return recv_checkpoint(self, src_rank, metadata, step, timeout)
+
+        with (
+            patch.object(HTTPTransport, "recv_checkpoint", recv_checkpoint_fail_once),
+            self.assertLogs("torchft_commits", level="INFO") as commit_logs,
+            ThreadPoolExecutor(max_workers=num_replicas) as executor,
+        ):
+            for replica_id, event_injector in zip(range(num_replicas), event_injectors):
+                runner = Runner(
+                    replica_id=replica_id,
+                    num_replicas=num_replicas,
+                    lighthouse_address=lighthouse.address(),
+                    event_injector=event_injector,
+                    world_size=world_size,
+                    manager_args={
+                        "use_async_quorum": use_async_quorum,
+                    },
+                    train_loop=ddp_train_loop,
+                    # A rank that knows it failed to heal skips the allreduce,
+                    # its peer in the other replica group then waits this long.
+                    train_loop_args={"pg_timeout": timedelta(seconds=5)},
+                )
+                futures.append(executor.submit(runner.run_replica))
+
+            state_dicts = []
+
+            for fut in as_completed(futures):
+                try:
+                    state_dicts.append(fut.result())
+                except Exception as e:
+                    print(e)
+                    raise
+
+        self.assertEqual(len(recv_failures), 1)
+
+        # Only one rank of the restarted replica group heals at first, so its
+        # ranks are at different steps. The replica group must not commit like
+        # that and must recover as a whole instead.
+        commits: Dict[Tuple[str, int], List[Tuple[int, bool]]] = defaultdict(list)
+        for record in commit_logs.records:
+            # pyrefly: ignore [missing-attribute]
+            key = (record.replica_id, record.rank)
+            # pyrefly: ignore [missing-attribute]
+            commits[key].append((record.step, record.commit_result))
+        for replica_id in range(num_replicas):
+            rank0, rank1 = commits[(str(replica_id), 0)], commits[(str(replica_id), 1)]
+            self.assertEqual(len(rank0), len(rank1))
+            for (step0, committed), (step1, _) in zip(rank0, rank1):
+                if committed:
+                    self.assertEqual(step0, step1)
+
+        for state_dict in state_dicts:
+            torch.testing.assert_close(state_dict, state_dicts[0])
+
+    @parameterized.expand(
+        [
+            ("async_quorum", True),
+            ("sync_quorum", False),
+        ]
+    )
+    def test_recovery_from_ranks_at_different_steps(
+        self, name: str, use_async_quorum: bool
+    ) -> None:
+        lighthouse = LighthouseServer(
+            bind="[::]:0",
+            min_replicas=2,
+        )
+        self.addCleanup(lighthouse.shutdown)
+        world_size = 2
+        stores: List[dist.TCPStore] = []
+
+        def start_replica(replica_id: int) -> List[CountingWorker]:
+            stores.append(
+                dist.TCPStore(
+                    host_name="localhost",
+                    port=0,
+                    is_master=True,
+                    wait_for_workers=False,
+                )
+            )
+            workers = []
+            for rank in range(world_size):
+                worker = CountingWorker(
+                    replica_id=replica_id,
+                    rank=rank,
+                    world_size=world_size,
+                    store_port=stores[-1].port,
+                    lighthouse_address=lighthouse.address(),
+                    use_async_quorum=use_async_quorum,
+                )
+                self.addCleanup(worker.manager.shutdown, wait=False)
+                workers.append(worker)
+            return workers
+
+        def step(
+            workers: List[CountingWorker], errors: Tuple[CountingWorker, ...] = ()
+        ) -> None:
+            quorums = threading.Barrier(len(workers))
+            with ThreadPoolExecutor(max_workers=len(workers)) as executor:
+                futures = [
+                    executor.submit(worker.step, quorums, error=worker in errors)
+                    for worker in workers
+                ]
+                for fut in futures:
+                    fut.result()
+
+        def steps(workers: List[CountingWorker]) -> List[int]:
+            return [worker.manager.current_step() for worker in workers]
+
+        replica0 = start_replica(0)
+        replica1 = start_replica(1)
+
+        # Replica group 1 falls one step behind.
+        step(replica0 + replica1)
+        step(replica0 + replica1, errors=(replica1[1],))
+        self.assertEqual(steps(replica0), [2, 2])
+        self.assertEqual(steps(replica1), [1, 1])
+
+        # Replica group 1 recovers, but the checkpoint fetch of its rank 1
+        # fails, so its ranks are at different steps.
+        with patch.object(
+            replica1[1].manager._checkpoint_transport,
+            "recv_checkpoint",
+            side_effect=RuntimeError("injected recv_checkpoint failure"),
+        ):
+            step(replica0 + replica1)
+        self.assertEqual(steps(replica1), [2, 1])
+
+        # Replica group 0 restarts from scratch. It must not recover from
+        # replica group 1, whose rank 0 is ahead of its rank 1. Replica group
+        # 1 recovers from it instead, and both commit that step.
+        for worker in replica0:
+            worker.manager.shutdown(wait=False)
+        replica0 = start_replica(0)
+        with self.assertLogs("torchft.manager", level="ERROR") as logs:
+            step(replica0 + replica1)
+
+        # both ranks of replica group 1 say that they go back to step 0, as
+        # an error since they lose steps
+        self.assertEqual(
+            sum("recovering to an older step" in line for line in logs.output), 2
+        )
+        for worker in replica0 + replica1:
+            # the state of a rank is the state of its step
+            self.assertEqual(worker.commits, worker.manager.current_step())
+        self.assertEqual(steps(replica0), [1, 1])
+        self.assertEqual(steps(replica1), [1, 1])
 
     def test_quorum_timeout(self) -> None:
         with ExitStack() as stack:

@@ -814,6 +814,8 @@ class TestManager(TestCase):
         with self.assertRaisesRegex(RuntimeError, "recv failure"):
             raise error.original_exception
 
+        # a worker that sends its checkpoint is at max_step
+        quorum.max_step = manager.current_step()
         quorum.recover_dst_replica_ranks = [0]
         manager.start_quorum()
         manager.wait_quorum()
@@ -847,7 +849,8 @@ class TestManager(TestCase):
         quorum.replica_world_size = 2
         quorum.recover_src_manager_address = "manager address"
         quorum.store_address = f"localhost:{self.store.port}"
-        quorum.max_step = 1
+        # a worker that sends its checkpoint is at max_step
+        quorum.max_step = manager.current_step()
         quorum.max_replica_rank = 0
         quorum.max_world_size = 2
         quorum.heal = False
@@ -872,6 +875,49 @@ class TestManager(TestCase):
             [c[0] for c in order.mock_calls], ["wait_event", "send_checkpoint"]
         )
         recovery_stream.wait_event.assert_called_once_with(state_dict_ready)
+
+    @patch("torchft.manager.ManagerClient", autospec=True)
+    def test_quorum_send_checkpoint_step(self, client_mock: MagicMock) -> None:
+        manager = self._create_manager(use_async_quorum=True)
+        client_mock().should_commit = mock_should_commit
+
+        transport = MagicMock(spec=CheckpointTransport)
+        manager._checkpoint_transport = transport
+
+        quorum = QuorumResult()
+        quorum.quorum_id = 123
+        quorum.replica_rank = 1
+        quorum.replica_world_size = 2
+        quorum.store_address = f"localhost:{self.store.port}"
+        quorum.max_step = 0
+        quorum.max_replica_rank = 1
+        quorum.max_world_size = 2
+        quorum.heal = False
+        quorum.recover_dst_replica_ranks = [0]
+
+        client_mock()._quorum.return_value = quorum
+
+        # this worker is at max_step, its state is the checkpoint for max_step
+        manager.start_quorum()
+        manager.wait_quorum()
+        self.assertEqual(transport.send_checkpoint.call_count, 1)
+        self.assertEqual(transport.send_checkpoint.call_args.kwargs["step"], 0)
+        self.assertTrue(manager.should_commit())
+        self.assertEqual(manager.current_step(), 1)
+
+        # A worker that is ahead of or behind max_step must not send its state
+        # as the checkpoint for max_step.
+        for max_step in (0, 2):
+            quorum.max_step = max_step
+            manager.start_quorum()
+            manager.wait_quorum()
+            self.assertEqual(transport.send_checkpoint.call_count, 1)
+            self.assertFalse(manager.should_commit())
+
+            error = manager.errored()
+            assert error is not None
+            with self.assertRaisesRegex(RuntimeError, "this worker is at step 1"):
+                raise error.original_exception
 
     @patch("torchft.manager.ManagerClient", autospec=True)
     def test_quorum_configure_errors(self, client_mock: MagicMock) -> None:
@@ -903,6 +949,59 @@ class TestManager(TestCase):
         assert error is not None
         with self.assertRaisesRegex(RuntimeError, "configure failure"):
             raise error.original_exception
+
+    @patch("torchft.manager.ManagerClient", autospec=True)
+    def test_quorum_no_step(self, client_mock: MagicMock) -> None:
+        # No replica group has all of its workers at one step (max_step is
+        # -1): nothing participates, the collectives are skipped and every
+        # commit fails until max_retries.
+        for use_async_quorum in [True, False]:
+            manager = self._create_manager(
+                use_async_quorum=use_async_quorum, max_retries=1
+            )
+            client_mock().should_commit = mock_should_commit
+            transport = MagicMock(spec=CheckpointTransport)
+            manager._checkpoint_transport = transport
+
+            quorum = QuorumResult()
+            quorum.quorum_id = 123
+            quorum.replica_rank = 1
+            quorum.replica_world_size = 2
+            quorum.store_address = f"localhost:{self.store.port}"
+            quorum.max_step = -1
+            quorum.max_replica_rank = None
+            quorum.max_world_size = 0
+            quorum.heal = False
+            client_mock()._quorum.return_value = quorum
+
+            for attempt in range(2):
+                manager.start_quorum()
+                manager.allreduce(torch.tensor([1.0])).wait()
+
+                self.assertFalse(manager.is_participating())
+                self.assertEqual(manager.num_participants(), 0)
+                # pyrefly: ignore [missing-attribute]
+                self.assertEqual(manager._pg.allreduce.call_count, 0)
+                error = manager.errored()
+                assert error is not None
+                with self.assertRaisesRegex(
+                    RuntimeError, "no replica group has all of its workers at one step"
+                ):
+                    raise error.original_exception
+
+                if attempt == 0:
+                    self.assertFalse(manager.should_commit())
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "exceeding max_retries=1"
+                    ):
+                        manager.should_commit()
+
+            self.assertEqual(manager.current_step(), 0)
+            self.assertEqual(manager._commit_failures, 2)
+            transport.send_checkpoint.assert_not_called()
+            transport.recv_checkpoint.assert_not_called()
+            self.load_state_dict.assert_not_called()
 
     @patch("torchft.manager.ManagerClient", autospec=True)
     def test_max_retries(self, client_mock: MagicMock) -> None:
