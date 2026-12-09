@@ -5,11 +5,12 @@
 # LICENSE file in the root directory of this source tree.
 
 import pickle
+import time
 import urllib.error
 from collections import OrderedDict
 from contextlib import nullcontext
 from datetime import timedelta
-from typing import Dict
+from typing import Dict, List
 from unittest import skipUnless, TestCase
 from unittest.mock import MagicMock, patch
 
@@ -17,8 +18,11 @@ import torch
 from parameterized import parameterized
 from torch.utils._pytree import tree_leaves, tree_structure
 from torchft.checkpointing.http_transport import (
+    _status_message,
     _to_cpu,
     _unflatten_skeleton,
+    _value_path,
+    CheckpointError,
     HTTPTransport,
 )
 from torchft.checkpointing.http_transport_bench import main as bench_main
@@ -291,6 +295,206 @@ class TestHTTPTransport(TestCase):
         )
         assertStateDictEqual(self, out, expected)
         server.shutdown()
+
+    def _failing_tensor(self) -> MagicMock:
+        # A staging copy that fails, e.g. of a parameter whose storage FSDP freed.
+        tensor = MagicMock(spec=torch.Tensor)
+        tensor.device = torch.device(_PRIVATEUSE1)
+        tensor.cpu.side_effect = RuntimeError("copy exceeds source storage bounds")
+        return tensor
+
+    def test_to_cpu_names_the_failing_value(self) -> None:
+        with self.assertRaisesRegex(
+            CheckpointError, "RuntimeError at #2: copy exceeds source storage bounds"
+        ) as ctx:
+            _to_cpu([torch.rand(2), "x", self._failing_tensor()], False)
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+
+        with self.assertRaisesRegex(CheckpointError, "RuntimeError at w2: "):
+            _to_cpu(
+                [torch.rand(2), "x", self._failing_tensor()],
+                False,
+                describe=lambda i: f"w{i}",
+            )
+
+    @parameterized.expand([("no chunks", 0), ("chunked", 2)])
+    def test_failed_send_fails_readers_at_once(
+        self, name: str, num_chunks: int
+    ) -> None:
+        # A failed staging must not leave the server disallowed: a peer fetching
+        # that step gets a 500 with the error now, not after its full timeout.
+        server: HTTPTransport[Dict[str, object]] = HTTPTransport(
+            timeout=timedelta(seconds=60), num_chunks=num_chunks
+        )
+        state_dict: Dict[str, object] = {
+            "ok": torch.rand(3),
+            "model": {"w": self._failing_tensor()},
+        }
+        with self.assertRaisesRegex(RuntimeError, "storage bounds"):
+            server.send_checkpoint(
+                dst_ranks=[1],
+                step=5,
+                state_dict=state_dict,
+                timeout=timedelta(seconds=60),
+            )
+        self.assertFalse(server._checkpoint_lock.w_locked())
+
+        start = time.monotonic()
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            server.recv_checkpoint(
+                src_rank=0,
+                metadata=server.metadata(),
+                step=5,
+                timeout=timedelta(seconds=60),
+            )
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(ctx.exception.code, 500)
+        self.assertIn("could not be staged", str(ctx.exception.reason))
+        self.assertIn("['model']['w']", str(ctx.exception.reason))
+        self.assertIn("storage bounds", str(ctx.exception.reason))
+
+        # should_commit's disallow still works, and the next send serves again.
+        server.disallow_checkpoint()
+        expected: Dict[str, object] = {"tensor": torch.rand(4)}
+        server.send_checkpoint(
+            dst_ranks=[1], step=6, state_dict=expected, timeout=timedelta(seconds=60)
+        )
+        out = server.recv_checkpoint(
+            src_rank=0,
+            metadata=server.metadata(),
+            step=6,
+            timeout=timedelta(seconds=60),
+        )
+        assertStateDictEqual(self, out, expected)
+        server.shutdown()
+
+    @parameterized.expand([("no chunks", 0), ("chunked", 2)])
+    def test_send_after_failed_send_stages_under_the_lock(
+        self, name: str, num_chunks: int
+    ) -> None:
+        # A failed send allows the checkpoint, to serve its error. A send after it
+        # with no disallow between must still stage under the write lock, so no
+        # reader sees the cleared state of the failed send as a checkpoint.
+        server: HTTPTransport[Dict[str, object]] = HTTPTransport(
+            timeout=timedelta(seconds=60), num_chunks=num_chunks
+        )
+        with self.assertRaisesRegex(RuntimeError, "storage bounds"):
+            server.send_checkpoint(
+                dst_ranks=[1],
+                step=5,
+                state_dict={"w": self._failing_tensor()},
+                timeout=timedelta(seconds=60),
+            )
+        self.assertFalse(server._checkpoint_lock.w_locked())
+
+        locked_while_staging = []
+        to_cpu = _to_cpu
+
+        def record_lock(
+            values: List[object], pin_memory: bool, **kwargs: object
+        ) -> List[object]:
+            locked_while_staging.append(server._checkpoint_lock.w_locked())
+            return to_cpu(values, pin_memory)
+
+        expected: Dict[str, object] = {"tensor": torch.rand(4)}
+        with patch(
+            "torchft.checkpointing.http_transport._to_cpu", side_effect=record_lock
+        ):
+            server.send_checkpoint(
+                dst_ranks=[1],
+                step=6,
+                state_dict=expected,
+                timeout=timedelta(seconds=60),
+            )
+        self.assertEqual(locked_while_staging, [True])
+        out = server.recv_checkpoint(
+            src_rank=0,
+            metadata=server.metadata(),
+            step=6,
+            timeout=timedelta(seconds=60),
+        )
+        assertStateDictEqual(self, out, expected)
+        server.shutdown()
+
+    def test_failed_send_releases_lock_when_key_lookup_fails(self) -> None:
+        # tree_flatten_with_path raises for a pytree node registered without
+        # flatten_with_keys_fn. The error then names the leaf by index, and the
+        # lock is still released.
+        server = HTTPTransport(timeout=timedelta(seconds=60), num_chunks=0)
+        state_dict = {"ok": torch.rand(3), "w": self._failing_tensor()}
+        with patch(
+            "torchft.checkpointing.http_transport.tree_flatten_with_path",
+            side_effect=ValueError("Did not find a flatten_with_keys_fn"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "storage bounds"):
+                server.send_checkpoint(
+                    dst_ranks=[1],
+                    step=5,
+                    state_dict=state_dict,
+                    timeout=timedelta(seconds=60),
+                )
+        self.assertFalse(server._checkpoint_lock.w_locked())
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            server.recv_checkpoint(
+                src_rank=0,
+                metadata=server.metadata(),
+                step=5,
+                timeout=timedelta(seconds=60),
+            )
+        self.assertEqual(ctx.exception.code, 500)
+        self.assertIn("RuntimeError at #1", str(ctx.exception.reason))
+        server.shutdown()
+
+    @parameterized.expand(
+        [
+            ("flatten", "tree_flatten"),
+            ("unflatten", "tree_unflatten"),
+            ("split", "_split_chunks"),
+        ]
+    )
+    def test_failed_send_outside_staging_fails_readers_at_once(
+        self, name: str, target: str
+    ) -> None:
+        # The flatten before the staging and the unflatten and split after it
+        # raise inside the same try: the lock is released and a reader gets the
+        # error at once.
+        server: HTTPTransport[Dict[str, object]] = HTTPTransport(
+            timeout=timedelta(seconds=60), num_chunks=2
+        )
+        with patch(
+            f"torchft.checkpointing.http_transport.{target}",
+            side_effect=ValueError(f"{name} failed"),
+        ):
+            with self.assertRaisesRegex(
+                CheckpointError, f"ValueError: {name} failed"
+            ) as raised:
+                server.send_checkpoint(
+                    dst_ranks=[1],
+                    step=5,
+                    state_dict={"w": torch.rand(3)},
+                    timeout=timedelta(seconds=60),
+                )
+        self.assertIsInstance(raised.exception.__cause__, ValueError)
+        self.assertFalse(server._checkpoint_lock.w_locked())
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            server.recv_checkpoint(
+                src_rank=0,
+                metadata=server.metadata(),
+                step=5,
+                timeout=timedelta(seconds=60),
+            )
+        self.assertEqual(ctx.exception.code, 500)
+        self.assertIn(f"ValueError: {name} failed", str(ctx.exception.reason))
+        server.shutdown()
+
+    def test_value_path(self) -> None:
+        self.assertEqual(_value_path({"a": 1, "b": {"c": 2}}, 1), "['b']['c']")
+        self.assertEqual(_value_path({"a": 1}, 5), "#5")
+
+    def test_status_message(self) -> None:
+        self.assertEqual(_status_message("a\nb\r\n  c"), "a b c")
+        self.assertEqual(_status_message("caf\u00e9 \u2713"), "caf\u00e9 ?")
+        self.assertEqual(len(_status_message("x" * 5000)), 1000)
 
     def test_benchmark(self) -> None:
         bench_main(

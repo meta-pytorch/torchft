@@ -11,10 +11,11 @@ Checkpointing
 This module implements methods for checkpointing and resuming training from a checkpoint.
 """
 
-from torchft.checkpointing.http_transport import HTTPTransport
+from torchft.checkpointing.http_transport import CheckpointError, HTTPTransport
 from torchft.checkpointing.transport import CheckpointTransport
 
 __all__ = [
+    "CheckpointError",
     "HTTPTransport",
     "CheckpointTransport",
 ]
