@@ -717,12 +717,6 @@ def _has_nixl() -> bool:
 
 @skipUnless(_has_nixl(), "needs NIXL and torch.distributed._transport")
 class DistTransportNIXLTest(TestCase):
-    """
-    Accelerators whose ``data_ptr()`` is not the device address (AWS Neuron)
-    need their backend to call
-    ``torch.distributed._transport.register_device_address`` first.
-    """
-
     def tearDown(self) -> None:
         if dist.is_initialized():
             dist.destroy_process_group()
