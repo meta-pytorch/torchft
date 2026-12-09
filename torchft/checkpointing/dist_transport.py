@@ -197,8 +197,8 @@ class DistTransport(CheckpointTransport[T]):
     No process group is used: connection bytes and the mailbox descriptor
     travel in ``metadata()``, and readers report completion with transport
     notifications, so the backend must support notifications. State moves
-    device to device when the backend supports it (for example NIXL over UCX on
-    CUDA, or over LIBFABRIC/EFA on AWS Neuron).
+    device to device when the backend supports it (for example NIXL over UCX or
+    LIBFABRIC).
 
     Source storages stay registered across sends while they are in the sent
     state dict, so repeated heals reuse the registration (some backends, such as
