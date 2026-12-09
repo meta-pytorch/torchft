@@ -16,7 +16,12 @@ from http.server import BaseHTTPRequestHandler
 from typing import cast, Generator, List, Optional, Sequence, Sized, TypeVar
 
 import torch
-from torch.utils._pytree import tree_flatten, tree_unflatten
+from torch.utils._pytree import (
+    keystr,
+    tree_flatten,
+    tree_flatten_with_path,
+    tree_unflatten,
+)
 from torchft.checkpointing._rwlock import RWLock
 from torchft.checkpointing._serialization import _streaming_load, _streaming_save
 from torchft.checkpointing.transport import CheckpointTransport
@@ -65,6 +70,9 @@ class HTTPTransport(CheckpointTransport[T]):
         self._state_dict: Optional[T] = None
         self._num_chunks = num_chunks
         self._weights_only = weights_only
+        # Why the checkpoint of the step being served could not be staged:
+        # requests for it fail at once with this instead of waiting for it.
+        self._error: Optional[str] = None
         # _to_cpu stages any non-CPU tensor. It uses a separate stream only if
         # the accelerator's streams can be synchronized (not MPS); otherwise it
         # stages on the current stream.
@@ -110,6 +118,16 @@ class HTTPTransport(CheckpointTransport[T]):
                             )
                             return
 
+                        if ckpt_server._error is not None:
+                            self.send_error(
+                                500,
+                                _status_message(
+                                    f"checkpoint for step {step} could not be staged: "
+                                    f"{ckpt_server._error}"
+                                ),
+                            )
+                            return
+
                         key = parts[3]
                         if key == "full":
                             self.send_response(200)
@@ -140,7 +158,7 @@ class HTTPTransport(CheckpointTransport[T]):
                     logger.exception(
                         f"Exception in checkpoint server when handling {self.path=}: {e}",
                     )
-                    self.send_error(500, str(e))
+                    self.send_error(500, _status_message(str(e)))
 
         server_address = ("", 0)
         self._server = _IPv6HTTPServer(server_address, RequestHandler)
@@ -228,30 +246,53 @@ class HTTPTransport(CheckpointTransport[T]):
     def send_checkpoint(
         self, dst_ranks: List[int], step: int, state_dict: T, timeout: timedelta
     ) -> None:
-        values, spec = tree_flatten(state_dict)
+        self._error = None
 
-        if self._stream is not None:
-            # The copies below run on the staging stream. Order them after the
-            # work already queued on the caller's current stream, which wrote
-            # these tensors; otherwise a copy can read a tensor before it is
-            # written.
-            self._stream.wait_stream(torch.accelerator.current_stream())
+        try:
+            values, spec = tree_flatten(state_dict)
+            if self._stream is not None:
+                # The copies below run on the staging stream. Order them after the
+                # work already queued on the caller's current stream, which wrote
+                # these tensors; otherwise a copy can read a tensor before it is
+                # written.
+                self._stream.wait_stream(torch.accelerator.current_stream())
 
-        with get_stream_context(self._stream):
-            with _time("transferring state_dict to CPU"):
-                values = _to_cpu(values, pin_memory=False)
-                if self._stream is not None:
-                    self._stream.synchronize()
+            with get_stream_context(self._stream):
+                with _time("transferring state_dict to CPU"):
+                    values = _to_cpu(values, pin_memory=False)
+                    if self._stream is not None:
+                        self._stream.synchronize()
 
-        # Unflatten so non-chunked transfer uses CPU tensors
-        self._state_dict = tree_unflatten(values, spec)
+            # Unflatten so non-chunked transfer uses CPU tensors
+            served = tree_unflatten(values, spec)
+            # TreeSpec can't be loaded with weights_only=True so chunked transfer
+            # sends the structure with index leaves instead.
+            skeleton = (
+                tree_unflatten(list(range(len(values))), spec)
+                if self._num_chunks > 0
+                else None
+            )
+            chunks = _split_chunks(values, self._num_chunks)
+        except Exception as e:
+            # Serve the error: the peers fetching this step fail at once with it
+            # instead of waiting out their timeout on a checkpoint that never comes.
+            # Set _error before allow_checkpoint publishes it, and release the
+            # lock even if describing the error fails.
+            self._state_dict = None
+            self._skeleton = None
+            self._chunks = None
+            try:
+                index = getattr(e, "_torchft_value_index", None)
+                where = "" if index is None else f" at {_value_path(state_dict, index)}"
+                self._error = f"{type(e).__name__}{where}: {e}"
+            except Exception:
+                self._error = type(e).__name__
+            self.allow_checkpoint(step)
+            raise
 
-        # TreeSpec can't be loaded with weights_only=True so chunked transfer
-        # sends the structure with index leaves instead.
-        if self._num_chunks > 0:
-            self._skeleton = tree_unflatten(list(range(len(values))), spec)
-        self._chunks = _split_chunks(values, self._num_chunks)
-
+        self._state_dict = served
+        self._skeleton = skeleton
+        self._chunks = chunks
         self.allow_checkpoint(step)
 
     def recv_checkpoint(
@@ -306,16 +347,23 @@ def _unflatten_skeleton(skeleton: object, values: Sequence[object]) -> object:
 
 def _to_cpu(values: List[T], pin_memory: bool) -> List[T]:
     out = []
-    for v in values:
+    for i, v in enumerate(values):
         if isinstance(v, torch.Tensor):
             # Stage tensors on any accelerator (or other non-CPU device) to CPU.
             if v.device.type not in ("cpu", "meta"):
-                if pin_memory:
-                    cpu = torch.empty(*tuple(v.size()), dtype=v.dtype, pin_memory=True)
-                    cpu.copy_(v, non_blocking=True)
-                    out.append(cpu)
-                else:
-                    out.append(v.cpu())
+                try:
+                    if pin_memory:
+                        cpu = torch.empty(
+                            *tuple(v.size()), dtype=v.dtype, pin_memory=True
+                        )
+                        cpu.copy_(v, non_blocking=True)
+                        out.append(cpu)
+                    else:
+                        out.append(v.cpu())
+                except Exception as e:
+                    # Which value failed, for the caller's error.
+                    e._torchft_value_index = i  # pyrefly: ignore [missing-attribute]
+                    raise
             else:
                 out.append(v)
         else:
@@ -323,6 +371,24 @@ def _to_cpu(values: List[T], pin_memory: bool) -> List[T]:
             out.append(v)
     # pyrefly: ignore [bad-return]
     return out
+
+
+def _value_path(state_dict: object, index: int) -> str:
+    """The pytree key of leaf ``index`` of ``state_dict``, or ``#index``.
+
+    ``tree_flatten_with_path`` raises for a node registered without
+    ``flatten_with_keys_fn``, which ``tree_flatten`` accepts.
+    """
+    try:
+        return keystr(tree_flatten_with_path(state_dict)[0][index][0])
+    except Exception:
+        return f"#{index}"
+
+
+def _status_message(message: str) -> str:
+    """``message`` fit for an HTTP status line (one line, latin-1, bounded)."""
+    one_line = " ".join(message.split())
+    return one_line.encode("latin-1", "replace").decode("latin-1")[:1000]
 
 
 def _split_chunks(values: List[T], num_chunks: int) -> List[List[T]]:
