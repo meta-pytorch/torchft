@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler
-from typing import cast, Generator, List, Optional, Sequence, Sized, TypeVar
+from typing import Callable, cast, Generator, List, Optional, Sequence, Sized, TypeVar
 
 import torch
 from torch.utils._pytree import (
@@ -31,6 +31,14 @@ from torchft.utils import get_stream_context, synchronizable_stream
 logger: logging.Logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+
+class CheckpointError(RuntimeError):
+    """``send_checkpoint`` could not stage the checkpoint of a step.
+
+    The original exception is the ``__cause__``. Peers fetching that step get
+    ``str()`` of this error.
+    """
 
 
 @contextmanager
@@ -72,7 +80,7 @@ class HTTPTransport(CheckpointTransport[T]):
         self._weights_only = weights_only
         # Why the checkpoint of the step being served could not be staged:
         # requests for it fail at once with this instead of waiting for it.
-        self._error: Optional[str] = None
+        self._error: Optional[CheckpointError] = None
         # _to_cpu stages any non-CPU tensor. It uses a separate stream only if
         # the accelerator's streams can be synchronized (not MPS); otherwise it
         # stages on the current stream.
@@ -262,7 +270,11 @@ class HTTPTransport(CheckpointTransport[T]):
 
             with get_stream_context(self._stream):
                 with _time("transferring state_dict to CPU"):
-                    values = _to_cpu(values, pin_memory=False)
+                    values = _to_cpu(
+                        values,
+                        pin_memory=False,
+                        describe=lambda i: _value_path(state_dict, i),
+                    )
                     if self._stream is not None:
                         self._stream.synchronize()
 
@@ -284,14 +296,18 @@ class HTTPTransport(CheckpointTransport[T]):
             self._state_dict = None
             self._skeleton = None
             self._chunks = None
-            try:
-                index = getattr(e, "_torchft_value_index", None)
-                where = "" if index is None else f" at {_value_path(state_dict, index)}"
-                self._error = f"{type(e).__name__}{where}: {e}"
-            except Exception:
-                self._error = type(e).__name__
+            if isinstance(e, CheckpointError):
+                error = e
+            else:
+                try:
+                    error = CheckpointError(f"{type(e).__name__}: {e}")
+                except Exception:
+                    error = CheckpointError(type(e).__name__)
+            self._error = error
             self.allow_checkpoint(step)
-            raise
+            if error is e:
+                raise
+            raise error from e
 
         self._error = None
         self._state_dict = served
@@ -349,7 +365,16 @@ def _unflatten_skeleton(skeleton: object, values: Sequence[object]) -> object:
     return tree_unflatten([values[i] for i in indices], spec)
 
 
-def _to_cpu(values: List[T], pin_memory: bool) -> List[T]:
+def _to_cpu(
+    values: List[T],
+    pin_memory: bool,
+    describe: Optional[Callable[[int], str]] = None,
+) -> List[T]:
+    """Stage each non-CPU tensor of ``values`` to CPU.
+
+    A failed copy raises ``CheckpointError`` from it, naming the value with
+    ``describe(index)`` (``#index`` by default).
+    """
     out = []
     for i, v in enumerate(values):
         if isinstance(v, torch.Tensor):
@@ -365,9 +390,8 @@ def _to_cpu(values: List[T], pin_memory: bool) -> List[T]:
                     else:
                         out.append(v.cpu())
                 except Exception as e:
-                    # Which value failed, for the caller's error.
-                    e._torchft_value_index = i  # pyrefly: ignore [missing-attribute]
-                    raise
+                    where = describe(i) if describe is not None else f"#{i}"
+                    raise CheckpointError(f"{type(e).__name__} at {where}: {e}") from e
             else:
                 out.append(v)
         else:

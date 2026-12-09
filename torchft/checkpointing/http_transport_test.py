@@ -22,6 +22,7 @@ from torchft.checkpointing.http_transport import (
     _to_cpu,
     _unflatten_skeleton,
     _value_path,
+    CheckpointError,
     HTTPTransport,
 )
 from torchft.checkpointing.http_transport_bench import main as bench_main
@@ -303,9 +304,18 @@ class TestHTTPTransport(TestCase):
         return tensor
 
     def test_to_cpu_names_the_failing_value(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "storage bounds") as ctx:
+        with self.assertRaisesRegex(
+            CheckpointError, "RuntimeError at #2: copy exceeds source storage bounds"
+        ) as ctx:
             _to_cpu([torch.rand(2), "x", self._failing_tensor()], False)
-        self.assertEqual(getattr(ctx.exception, "_torchft_value_index", None), 2)
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+
+        with self.assertRaisesRegex(CheckpointError, "RuntimeError at w2: "):
+            _to_cpu(
+                [torch.rand(2), "x", self._failing_tensor()],
+                False,
+                describe=lambda i: f"w{i}",
+            )
 
     @parameterized.expand([("no chunks", 0), ("chunked", 2)])
     def test_failed_send_fails_readers_at_once(
@@ -380,7 +390,9 @@ class TestHTTPTransport(TestCase):
         locked_while_staging = []
         to_cpu = _to_cpu
 
-        def record_lock(values: List[object], pin_memory: bool) -> List[object]:
+        def record_lock(
+            values: List[object], pin_memory: bool, **kwargs: object
+        ) -> List[object]:
             locked_while_staging.append(server._checkpoint_lock.w_locked())
             return to_cpu(values, pin_memory)
 
@@ -453,13 +465,16 @@ class TestHTTPTransport(TestCase):
             f"torchft.checkpointing.http_transport.{target}",
             side_effect=ValueError(f"{name} failed"),
         ):
-            with self.assertRaisesRegex(ValueError, f"{name} failed"):
+            with self.assertRaisesRegex(
+                CheckpointError, f"ValueError: {name} failed"
+            ) as raised:
                 server.send_checkpoint(
                     dst_ranks=[1],
                     step=5,
                     state_dict={"w": torch.rand(3)},
                     timeout=timedelta(seconds=60),
                 )
+        self.assertIsInstance(raised.exception.__cause__, ValueError)
         self.assertFalse(server._checkpoint_lock.w_locked())
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             server.recv_checkpoint(
