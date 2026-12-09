@@ -30,10 +30,20 @@ import torch.distributed as dist
 from torch.distributed.tensor import distribute_tensor, DTensor
 from torchft.checkpointing.transport_test import assertStateDictEqual, make_state_dict
 
-if find_spec("torch.distributed._transport") is not None:
-    from torchft.checkpointing.dist_transport import _MAILBOX_HEAD
 
-_HAS_TRANSPORT: bool = find_spec("torch.distributed._transport") is not None
+def _has_transport() -> bool:
+    """torch.distributed._transport with notifications (torch 2.15 has none)."""
+    if find_spec("torch.distributed._transport") is None:
+        return False
+    import torch.distributed._transport as transport
+
+    return hasattr(transport, "Notification")
+
+
+_HAS_TRANSPORT: bool = _has_transport()
+
+if _HAS_TRANSPORT:
+    from torchft.checkpointing.dist_transport import _MAILBOX_HEAD
 
 # NIXL plugin for the NIXL tests; LIBFABRIC on hosts with EFA.
 _PLUGIN: str = os.environ.get("TORCHFT_TEST_NIXL_PLUGIN", "UCX")
@@ -318,7 +328,7 @@ def _send_recv(
         return send.exception(), results
 
 
-@skipUnless(_HAS_TRANSPORT, "needs torch.distributed._transport")
+@skipUnless(_HAS_TRANSPORT, "needs torch.distributed._transport with notifications")
 class DistTransportFakeTest(TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -715,7 +725,9 @@ def _has_nixl() -> bool:
     return find_spec("nixl") is not None and _HAS_TRANSPORT
 
 
-@skipUnless(_has_nixl(), "needs NIXL and torch.distributed._transport")
+@skipUnless(
+    _has_nixl(), "needs NIXL and torch.distributed._transport with notifications"
+)
 class DistTransportNIXLTest(TestCase):
     def tearDown(self) -> None:
         if dist.is_initialized():

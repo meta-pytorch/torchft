@@ -279,7 +279,8 @@ class DistTransport(CheckpointTransport[T]):
         self._opens += 1
         transport = new_transport(self._backend, **options)
         try:
-            if transport.max_notification_size() < _NOTIFY_BYTES:
+            max_size = getattr(transport, "max_notification_size", None)
+            if max_size is None or max_size() < _NOTIFY_BYTES:
                 raise ValueError(
                     f"transport {self._backend!r} does not support notifications "
                     f"of {_NOTIFY_BYTES} bytes, which DistTransport needs"
