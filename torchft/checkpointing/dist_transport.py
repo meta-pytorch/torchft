@@ -266,7 +266,10 @@ class DistTransport(CheckpointTransport[T]):
     # Endpoint lifecycle
 
     def _open(self) -> None:
-        """Create the endpoint and register the mailbox (caller holds no lock)."""
+        """Create the endpoint and register the mailbox.
+
+        Called from ``__init__`` and from ``_reset``, which holds ``self._lock``.
+        """
         from torch.distributed._transport import new_transport
 
         options = dict(self._transport_options)

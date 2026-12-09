@@ -667,7 +667,15 @@ class DistTransportFakeTest(TestCase):
 
     def test_shutdown_during_receive_does_not_reopen(self) -> None:
         sd = {"big": torch.ones(1 << 16)}
-        _FAULT.on_read = lambda t, n: "hang" if n == sd["big"].nbytes else None
+        reading = threading.Event()
+
+        def hang(t: Any, n: int) -> Optional[str]:
+            if n != sd["big"].nbytes:
+                return None
+            reading.set()
+            return "hang"
+
+        _FAULT.on_read = hang
         source, receiver = self.new(), self.new()
         metadata, opens = source.metadata(), receiver._opens
         with ThreadPoolExecutor(2) as pool:
@@ -675,7 +683,7 @@ class DistTransportFakeTest(TestCase):
             recv = pool.submit(
                 receiver.recv_checkpoint, 0, metadata, 1, timedelta(seconds=2)
             )
-            time.sleep(0.3)
+            self.assertTrue(reading.wait(timeout=5))
             receiver.shutdown(wait=False)
             self.assertIsNotNone(recv.exception())
         self.assertEqual(receiver._opens, opens)
