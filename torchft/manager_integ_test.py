@@ -637,6 +637,7 @@ class ManagerIntegTest(TestCase):
             bind="[::]:0",
             min_replicas=2,
         )
+        self.addCleanup(lighthouse.shutdown)
         num_replicas = 2
         world_size = 2
         futures = []
@@ -698,8 +699,6 @@ class ManagerIntegTest(TestCase):
                 except Exception as e:
                     print(e)
                     raise
-
-        lighthouse.shutdown()
 
         self.assertEqual(len(recv_failures), 1)
 

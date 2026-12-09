@@ -557,10 +557,15 @@ fn compute_quorum_results(
 
     let step = participants[replica_rank].step;
 
-    // Compute the details for workers at max step.
+    // Compute the details for workers at max step. A replica group with no
+    // step (NO_STEP) doesn't participate: its workers are at different steps.
+    // So when no replica group has a step, no replica group participates.
     let max_step = participants.iter().map(|p| p.step).max().unwrap();
-    let max_participants: Vec<&QuorumMember> =
-        participants.iter().filter(|p| p.step == max_step).collect();
+    let max_participants: Vec<&QuorumMember> = if max_step == NO_STEP {
+        Vec::new()
+    } else {
+        participants.iter().filter(|p| p.step == max_step).collect()
+    };
     let max_replica_rank = max_participants.iter().enumerate().find_map(|(i, p)| {
         if p.replica_id == replica_id {
             Some(i as i64)
@@ -571,8 +576,11 @@ fn compute_quorum_results(
 
     // The primary TCPStore to use for this rank.
     // There is one TCPStore per replica.
-    let primary_replica_rank = group_rank as usize % max_participants.len();
-    let primary = max_participants[primary_replica_rank];
+    let primary = if max_participants.is_empty() {
+        &participants[group_rank as usize % participants.len()]
+    } else {
+        max_participants[group_rank as usize % max_participants.len()]
+    };
 
     // Compute recovery assignments
 
@@ -1250,6 +1258,7 @@ mod tests {
         let member = |replica_id: &str, step: i64| QuorumMember {
             replica_id: replica_id.to_string(),
             address: format!("addr_{replica_id}"),
+            store_address: format!("store_{replica_id}"),
             step,
             world_size: 2,
             ..Default::default()
@@ -1278,6 +1287,8 @@ mod tests {
             let results = compute_quorum_results("replica_1", group_rank, &quorum, true)?;
             assert!(!results.heal);
             assert_eq!(results.recover_dst_replica_ranks, vec![0, 2]);
+            assert_eq!(results.max_replica_rank, Some(0));
+            assert_eq!(results.max_world_size, 1);
         }
 
         // The same on the first step, where each group rank recovers from its
@@ -1299,17 +1310,31 @@ mod tests {
             assert_eq!(results.recover_dst_replica_ranks, vec![0]);
         }
 
-        // No replica group has a step: there is nothing to recover from.
+        // No replica group has a step: there is nothing to recover from, and
+        // no replica group participates.
         let quorum = Quorum {
             quorum_id: 1,
             participants: vec![member("replica_0", NO_STEP), member("replica_1", NO_STEP)],
             created: None,
         };
-        for replica_id in ["replica_0", "replica_1"] {
-            let results = compute_quorum_results(replica_id, 0, &quorum, true)?;
-            assert_eq!(results.max_step, NO_STEP);
-            assert!(!results.heal);
-            assert!(results.recover_dst_replica_ranks.is_empty());
+        for init_sync in [true, false] {
+            for group_rank in 0..2 {
+                for replica_id in ["replica_0", "replica_1"] {
+                    let results =
+                        compute_quorum_results(replica_id, group_rank, &quorum, init_sync)?;
+                    assert_eq!(results.max_step, NO_STEP);
+                    assert!(!results.heal);
+                    assert_eq!(results.recover_src_replica_rank, None);
+                    assert!(results.recover_dst_replica_ranks.is_empty());
+                    assert_eq!(results.max_replica_rank, None);
+                    assert_eq!(results.max_world_size, 0);
+                    assert_eq!(results.replica_world_size, 2);
+                    assert_eq!(
+                        results.store_address,
+                        format!("store_replica_{}", group_rank % 2)
+                    );
+                }
+            }
         }
 
         Ok(())

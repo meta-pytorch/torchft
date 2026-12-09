@@ -951,6 +951,59 @@ class TestManager(TestCase):
             raise error.original_exception
 
     @patch("torchft.manager.ManagerClient", autospec=True)
+    def test_quorum_no_step(self, client_mock: MagicMock) -> None:
+        # No replica group has all of its workers at one step (max_step is
+        # -1): nothing participates, the collectives are skipped and every
+        # commit fails until max_retries.
+        for use_async_quorum in [True, False]:
+            manager = self._create_manager(
+                use_async_quorum=use_async_quorum, max_retries=1
+            )
+            client_mock().should_commit = mock_should_commit
+            transport = MagicMock(spec=CheckpointTransport)
+            manager._checkpoint_transport = transport
+
+            quorum = QuorumResult()
+            quorum.quorum_id = 123
+            quorum.replica_rank = 1
+            quorum.replica_world_size = 2
+            quorum.store_address = f"localhost:{self.store.port}"
+            quorum.max_step = -1
+            quorum.max_replica_rank = None
+            quorum.max_world_size = 0
+            quorum.heal = False
+            client_mock()._quorum.return_value = quorum
+
+            for attempt in range(2):
+                manager.start_quorum()
+                manager.allreduce(torch.tensor([1.0])).wait()
+
+                self.assertFalse(manager.is_participating())
+                self.assertEqual(manager.num_participants(), 0)
+                # pyrefly: ignore [missing-attribute]
+                self.assertEqual(manager._pg.allreduce.call_count, 0)
+                error = manager.errored()
+                assert error is not None
+                with self.assertRaisesRegex(
+                    RuntimeError, "no replica group has all of its workers at one step"
+                ):
+                    raise error.original_exception
+
+                if attempt == 0:
+                    self.assertFalse(manager.should_commit())
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "exceeding max_retries=1"
+                    ):
+                        manager.should_commit()
+
+            self.assertEqual(manager.current_step(), 0)
+            self.assertEqual(manager._commit_failures, 2)
+            transport.send_checkpoint.assert_not_called()
+            transport.recv_checkpoint.assert_not_called()
+            self.load_state_dict.assert_not_called()
+
+    @patch("torchft.manager.ManagerClient", autospec=True)
     def test_max_retries(self, client_mock: MagicMock) -> None:
         # Create a manager with max_retries=2
         manager = self._create_manager(max_retries=2)

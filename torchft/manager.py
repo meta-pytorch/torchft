@@ -215,10 +215,10 @@ class Manager:
                 ``torch.set_seed`` you should set this to False.
             max_retries: the maximum number of consecutive should_commit failures to allow
                 before raising an exception. If None, will retry indefinitely.
-                This includes a replica group whose workers are at different
-                steps when no replica group has all of its workers at one
-                step to recover from: all of its commits fail, with a warning
-                from the ManagerServer for each one.
+                This includes a quorum in which no replica group has all of
+                its workers at one step to recover from: no replica group
+                participates and all commits fail, with an error on each
+                worker and a warning from the ManagerServer for each one.
             quorum_retries: the number of times to retry the quorum before crashing
         """
         if not getattr(pg, "supports_reconfigure", False):
@@ -446,6 +446,11 @@ class Manager:
 
         self.wait_quorum()
         num_participants: int = self.num_participants()
+        if num_participants == 0:
+            # No replica group participates in this quorum, e.g. if no replica
+            # group has a step. That is the same on every worker, so they all
+            # skip the allreduce.
+            return _DummyWork(tensor)
 
         if not self.is_participating():
             tensor.zero_()
@@ -715,6 +720,20 @@ class Manager:
                 and self._participating_replica_rank >= self._min_replica_size
             ):
                 self._participating_replica_rank = None
+
+        if max_step < 0:
+            # No replica group has all of its workers at one step, see NO_STEP
+            # in manager.rs, so there is no state to train on or recover from.
+            # Nothing participates and the step fails: should_commit votes no
+            # and raises after max_retries.
+            self._participating_replica_rank = None
+            self._participating_replica_world_size = 0
+            self.report_error(
+                RuntimeError(
+                    f"no replica group has all of its workers at one step "
+                    f"({max_step=}), this worker is at step {self._step}"
+                )
+            )
 
         if quorum_id != self._quorum_id:
             self.quorum_logger.info(
