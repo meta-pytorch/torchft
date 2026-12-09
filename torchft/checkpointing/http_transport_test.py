@@ -10,7 +10,7 @@ import urllib.error
 from collections import OrderedDict
 from contextlib import nullcontext
 from datetime import timedelta
-from typing import Dict
+from typing import Dict, List
 from unittest import skipUnless, TestCase
 from unittest.mock import MagicMock, patch
 
@@ -349,6 +349,52 @@ class TestHTTPTransport(TestCase):
         server.send_checkpoint(
             dst_ranks=[1], step=6, state_dict=expected, timeout=timedelta(seconds=60)
         )
+        out = server.recv_checkpoint(
+            src_rank=0,
+            metadata=server.metadata(),
+            step=6,
+            timeout=timedelta(seconds=60),
+        )
+        assertStateDictEqual(self, out, expected)
+        server.shutdown()
+
+    @parameterized.expand([("no chunks", 0), ("chunked", 2)])
+    def test_send_after_failed_send_stages_under_the_lock(
+        self, name: str, num_chunks: int
+    ) -> None:
+        # A failed send allows the checkpoint, to serve its error. A send after it
+        # with no disallow between must still stage under the write lock, so no
+        # reader sees the cleared state of the failed send as a checkpoint.
+        server: HTTPTransport[Dict[str, object]] = HTTPTransport(
+            timeout=timedelta(seconds=60), num_chunks=num_chunks
+        )
+        with self.assertRaisesRegex(RuntimeError, "storage bounds"):
+            server.send_checkpoint(
+                dst_ranks=[1],
+                step=5,
+                state_dict={"w": self._failing_tensor()},
+                timeout=timedelta(seconds=60),
+            )
+        self.assertFalse(server._checkpoint_lock.w_locked())
+
+        locked_while_staging = []
+        to_cpu = _to_cpu
+
+        def record_lock(values: List[object], pin_memory: bool) -> List[object]:
+            locked_while_staging.append(server._checkpoint_lock.w_locked())
+            return to_cpu(values, pin_memory)
+
+        expected: Dict[str, object] = {"tensor": torch.rand(4)}
+        with patch(
+            "torchft.checkpointing.http_transport._to_cpu", side_effect=record_lock
+        ):
+            server.send_checkpoint(
+                dst_ranks=[1],
+                step=6,
+                state_dict=expected,
+                timeout=timedelta(seconds=60),
+            )
+        self.assertEqual(locked_while_staging, [True])
         out = server.recv_checkpoint(
             src_rank=0,
             metadata=server.metadata(),

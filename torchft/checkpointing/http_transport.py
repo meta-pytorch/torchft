@@ -246,7 +246,10 @@ class HTTPTransport(CheckpointTransport[T]):
     def send_checkpoint(
         self, dst_ranks: List[int], step: int, state_dict: T, timeout: timedelta
     ) -> None:
-        self._error = None
+        # Stage under the write lock even if the checkpoint is allowed (a send
+        # after a failed one, with no disallow between): a reader waits for the
+        # new checkpoint instead of reading it half staged.
+        self.disallow_checkpoint()
 
         try:
             values, spec = tree_flatten(state_dict)
@@ -290,6 +293,7 @@ class HTTPTransport(CheckpointTransport[T]):
             self.allow_checkpoint(step)
             raise
 
+        self._error = None
         self._state_dict = served
         self._skeleton = skeleton
         self._chunks = chunks
