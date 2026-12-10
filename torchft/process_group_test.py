@@ -697,6 +697,7 @@ class ProcessGroupTest(TestCase):
     def test_gloo_apis(self, device: str) -> None:
         if device == "cuda" and not torch.cuda.is_available():
             self.skipTest("CUDA is not available")
+            # pyrefly: ignore [unreachable]
             return
 
         store = TCPStore(
