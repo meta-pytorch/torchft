@@ -61,7 +61,9 @@ _MAILBOX_HEAD: int = struct.calcsize(_MAILBOX_FMT)
 _NOTIFY_PREFIX = b"torchft-dist:"
 # Longest notification payload; backends must carry at least this much.
 _NOTIFY_BYTES = 128
-_POLL_S = 0.01
+# Mailbox polling backs off from _POLL_MIN_S to _POLL_MAX_S.
+_POLL_MIN_S = 1e-4
+_POLL_MAX_S = 5e-3
 # Bound on waits after the caller's deadline passed: reporting a failure to the
 # source, and closing an endpoint whose transfer did not finish.
 _GRACE_S = 1.0
@@ -304,8 +306,13 @@ class DistTransport(CheckpointTransport[T]):
         self._metadata: str = metadata
         self._header: Optional[torch.Tensor] = None
         self._header_memory: Any = None
-        # storage key -> (registered uint8 tensor, memory)
-        self._source_registrations: dict[StorageKey, tuple[torch.Tensor, Any]] = {}
+        self._header_desc: bytes = b""
+        # storage key -> (registered uint8 tensor, memory, serialized descriptor)
+        self._source_registrations: dict[
+            StorageKey, tuple[torch.Tensor, Any, bytes]
+        ] = {}
+        # Reader buffers that persist across receives: name -> (tensor, memory).
+        self._reader_buffers: dict[str, tuple[torch.Tensor, Any]] = {}
         self._inplace_registrations: dict[StorageKey, tuple[torch.Tensor, Any]] = {}
         self._connected: set[bytes] = set()
         self._transport = transport
@@ -362,23 +369,26 @@ class DistTransport(CheckpointTransport[T]):
 
     # Source
 
-    def _register_sources(self, storages: list[torch.Tensor]) -> list[Any]:
+    def _register_sources(self, storages: list[torch.Tensor]) -> list[bytes]:
+        """Register the storages; return their serialized descriptors."""
         transport = self._endpoint()
         keys = [_storage_key(t) for t in storages]
         # Every earlier send has returned, so storages that left the state dict
         # can be released.
         for key in set(self._source_registrations) - set(keys):
-            _, memory = self._source_registrations.pop(key)
+            _, memory, _ = self._source_registrations.pop(key)
             try:
                 transport.unregister_memory(memory)
             except RuntimeError as e:
                 logger.warning("DistTransport: kept a registration: %s", e)
-        memories = []
+        descs = []
         for key, t in zip(keys, storages):
             if key not in self._source_registrations:
-                self._source_registrations[key] = (t, transport.register_memory(t))
-            memories.append(self._source_registrations[key][1])
-        return memories
+                memory = transport.register_memory(t)
+                desc = memory.to_remote_buffer().serialize()
+                self._source_registrations[key] = (t, memory, desc)
+            descs.append(self._source_registrations[key][2])
+        return descs
 
     def _publish(self, step: int, generation: int, header: bytes) -> None:
         transport = self._endpoint()
@@ -388,8 +398,9 @@ class DistTransport(CheckpointTransport[T]):
                 self._header_memory = None
             self._header = torch.empty(max(len(header), 1 << 20), dtype=torch.uint8)
             self._header_memory = transport.register_memory(self._header)
+            self._header_desc = self._header_memory.to_remote_buffer().serialize()
         self._header.numpy()[: len(header)] = memoryview(header)
-        desc = self._header_memory.to_remote_buffer().serialize()
+        desc = self._header_desc
         if _MAILBOX_HEAD + len(desc) > self._mailbox.numel():
             raise ValueError(
                 f"header descriptor ({len(desc)} B) does not fit the mailbox; "
@@ -477,7 +488,7 @@ class DistTransport(CheckpointTransport[T]):
                     header_leaves.append(("value", v))
             # Pending device writes (the optimizer step) must land before peers read.
             _synchronize({t.device for t in storages})
-            memories = iter(self._register_sources([t for t in storages if t.nbytes]))
+            descs = iter(self._register_sources([t for t in storages if t.nbytes]))
             buf = io.BytesIO()
             torch.save(
                 {
@@ -491,7 +502,7 @@ class DistTransport(CheckpointTransport[T]):
                     "storages": [
                         (
                             t.nbytes,
-                            next(memories).to_remote_buffer().serialize()
+                            next(descs)
                             if t.nbytes
                             # b"" is not weights_only loadable (GLOBAL bytes).
                             else None,
@@ -571,11 +582,26 @@ class DistTransport(CheckpointTransport[T]):
             raise
         self._release(transport, temporary, deadline)
 
+    def _reader_buffer(
+        self, transport: Any, name: str, nbytes: int
+    ) -> tuple[torch.Tensor, Any]:
+        """A registered host buffer of at least ``nbytes``, reused across receives."""
+        entry = self._reader_buffers.get(name)
+        if entry is None or entry[0].numel() < nbytes:
+            if entry is not None:
+                del self._reader_buffers[name]
+                transport.unregister_memory(entry[1])
+            t = torch.zeros(nbytes, dtype=torch.uint8)
+            entry = (t, transport.register_memory(t))
+            self._reader_buffers[name] = entry
+        return entry
+
     def _read_into(
-        self, transport: Any, memory: Any, remote: Any, deadline: float
+        self, transport: Any, memory: Any, nbytes: int, remote: Any, deadline: float
     ) -> None:
+        """Read ``remote`` into the first ``nbytes`` of ``memory``."""
         work = transport.read(
-            memory.to_mutable_view(),
+            memory.to_mutable_view()[:nbytes],
             remote,
             async_op=True,
             timeout=_remaining(deadline),
@@ -588,23 +614,37 @@ class DistTransport(CheckpointTransport[T]):
         local: torch.Tensor,
         memory: Any,
         mailbox: Any,
+        size: int,
         deadline: float,
     ) -> Optional[tuple[int, int, int, bytes]]:
-        """Read the mailbox once: (step, generation, header length, descriptor)."""
-        self._read_into(transport, memory, mailbox, deadline)
-        raw = local.numpy().tobytes()
-        magic, version, step, generation, header_len, desc_len, crc = (
+        """Read the mailbox once: (step, generation, header length, descriptor).
+
+        An idle poll reads only the record head; the descriptor is read once a
+        record is there.
+        """
+        self._read_into(
+            transport, memory, _MAILBOX_HEAD, mailbox[:_MAILBOX_HEAD], deadline
+        )
+        magic, version, _, _, _, desc_len, _ = struct.unpack_from(
+            _MAILBOX_FMT, local[:_MAILBOX_HEAD].numpy().tobytes()
+        )
+        if magic != _MAGIC or version != _VERSION or _MAILBOX_HEAD + desc_len > size:
+            return None  # not published, cleared, or caught mid-write
+        n = _MAILBOX_HEAD + desc_len
+        self._read_into(transport, memory, n, mailbox[:n], deadline)
+        raw = local[:n].numpy().tobytes()
+        magic, version, step, generation, header_len, desc_len2, crc = (
             struct.unpack_from(_MAILBOX_FMT, raw)
         )
-        desc = raw[_MAILBOX_HEAD : _MAILBOX_HEAD + desc_len]
+        desc = raw[_MAILBOX_HEAD:]
         if (
             magic == _MAGIC
             and version == _VERSION
-            and _MAILBOX_HEAD + desc_len <= local.numel()
+            and desc_len2 == desc_len
             and crc == _record_crc(step, generation, header_len, desc)
         ):
             return step, generation, header_len, desc
-        return None  # not published, cleared, or caught mid-write
+        return None  # changed between the two reads
 
     def recv_checkpoint(
         self, src_rank: int, metadata: str, step: int, timeout: timedelta
@@ -674,20 +714,10 @@ class DistTransport(CheckpointTransport[T]):
         self, mailbox: Any, size: int, step: int, deadline: float, attempt: _Attempt
     ) -> tuple[object, int, int]:
         transport = self._endpoint()
-        # One registered scratch buffer for every mailbox poll and the header.
-        scratch = torch.zeros(size, dtype=torch.uint8)
-        scratch_memory = transport.register_memory(scratch)
-        temporary: list[Any] = [scratch_memory]
+        temporary: list[Any] = []
         try:
             return self._receive_with(
-                transport,
-                scratch,
-                scratch_memory,
-                temporary,
-                mailbox,
-                step,
-                deadline,
-                attempt,
+                transport, temporary, mailbox, size, step, deadline, attempt
             )
         finally:
             if transport is self._transport:
@@ -696,40 +726,43 @@ class DistTransport(CheckpointTransport[T]):
     def _receive_with(
         self,
         transport: Any,
-        scratch: torch.Tensor,
-        scratch_memory: Any,
         temporary: list[Any],
         mailbox: Any,
+        size: int,
         step: int,
         deadline: float,
         attempt: _Attempt,
     ) -> tuple[object, int, int]:
+        # One registered scratch buffer for every mailbox poll.
+        scratch, scratch_memory = self._reader_buffer(transport, "mailbox", size)
+        delay = _POLL_MIN_S
         while True:
             record = self._poll_mailbox(
-                transport, scratch, scratch_memory, mailbox, deadline
+                transport, scratch, scratch_memory, mailbox, size, deadline
             )
             if record is not None and record[0] == step:
                 break
             if record is not None and record[0] > step:
                 raise RuntimeError(f"source is at step {record[0]}, expected {step}")
-            time.sleep(min(_POLL_S, _remaining(deadline)))
+            time.sleep(min(delay, _remaining(deadline)))
+            delay = min(delay * 2, _POLL_MAX_S)
         _, generation, header_len, desc = record
         attempt.generation = generation
         if not 0 < header_len <= self._max_header_bytes:
             raise ValueError(f"invalid checkpoint header length {header_len}")
 
-        raw = torch.empty(header_len, dtype=torch.uint8)
-        raw_memory = transport.register_memory(raw)
-        temporary.append(raw_memory)
+        raw, raw_memory = self._reader_buffer(transport, "header", header_len)
         self._read_into(
             transport,
             raw_memory,
+            header_len,
             self._remote_buffer_cls.deserialize(desc)[:header_len],
             deadline,
         )
         header = _check_header(
             torch.load(
-                io.BytesIO(raw.numpy().tobytes()), weights_only=self._weights_only
+                io.BytesIO(raw[:header_len].numpy().tobytes()),
+                weights_only=self._weights_only,
             ),
             step,
             generation,
@@ -824,7 +857,9 @@ class DistTransport(CheckpointTransport[T]):
         # change, so the same record after the reads proves they read this
         # attempt's state.
         if (
-            self._poll_mailbox(transport, scratch, scratch_memory, mailbox, deadline)
+            self._poll_mailbox(
+                transport, scratch, scratch_memory, mailbox, size, deadline
+            )
             != record
         ):
             raise RuntimeError(

@@ -423,10 +423,11 @@ class DistTransportFakeTest(TestCase):
                 local(got[k]).untyped_storage().data_ptr(),
                 local(dst[k]).untyped_storage().data_ptr(),
             )
-        # In-place registrations persist (one per storage, plus the mailbox);
-        # out-of-place temporaries are released.
+        # In-place registrations persist (one per storage, plus the mailbox and
+        # the reader's poll and header buffers); out-of-place temporaries are
+        # released.
         self.assertEqual(
-            len(receiver._transport.memories), len(receiver._inplace_registrations) + 1
+            len(receiver._transport.memories), len(receiver._inplace_registrations) + 3
         )
 
     def test_tied_weights(self) -> None:
@@ -506,8 +507,9 @@ class DistTransportFakeTest(TestCase):
         error, (got,) = _send_recv(source, [receiver], {"x": torch.ones(7)})
         self.assertIsInstance(got, RuntimeError)
         self.assertIsInstance(error, RuntimeError)
-        # Temporary registrations are released; only the mailbox remains.
-        self.assertEqual(len(receiver._transport.memories), 1)
+        # Temporary registrations are released; the mailbox and the reader's
+        # poll and header buffers remain.
+        self.assertEqual(len(receiver._transport.memories), 3)
 
     def test_missing_reader_times_out(self) -> None:
         sd = {"x": torch.ones(3)}
@@ -663,6 +665,16 @@ class DistTransportFakeTest(TestCase):
             recv.result()
         # Source storage and header, receiver header and destination.
         self.assertLessEqual(_FAULT.registrations - before, 4)
+
+    def test_warm_heal_registers_nothing(self) -> None:
+        dst = {"x": torch.zeros(2)}
+        source, receiver = self.new(), self.new(lambda: dst)
+        sd = {"x": torch.ones(2)}
+        self.assertIsNone(_send_recv(source, [receiver], sd)[0])
+        before = _FAULT.registrations
+        self.assertIsNone(_send_recv(source, [receiver], sd, step=2)[0])
+        # Source storages and header, reader buffers and destinations are reused.
+        self.assertEqual(_FAULT.registrations, before)
 
     def test_retired_inplace_destination_is_released(self) -> None:
         dst = {"x": torch.zeros(2)}
