@@ -113,8 +113,8 @@ class FuturesTest(TestCase):
         with self.assertRaisesRegex(AssertionError, "other references"):
             manager._clear_del_queue()
 
-    # Test that when a timeout handle gets stuck, `sys.exit(1)` is called
-    @patch("sys.exit")
+    # Test that when a timeout handle gets stuck, `os._exit(1)` is called
+    @patch("os._exit")
     def test_exit_on_stuck_callback(self, mock_exit: Mock) -> None:
         exit_event: threading.Event = threading.Event()
 
@@ -144,8 +144,7 @@ class FuturesTest(TestCase):
         thread.start()
 
         # 4. exit event will wake this up
-        exit_event.wait()
-        mock_exit.assert_called_once_with(1)
+        exited = exit_event.wait(timeout=10)
 
         # 5. event loop is still stuck, so let's unblock it
         callback_event.set()
@@ -153,3 +152,6 @@ class FuturesTest(TestCase):
         # 6. unblock the context and make sure it exits
         context_event.set()
         thread.join()
+
+        self.assertTrue(exited)
+        mock_exit.assert_called_once_with(1)

@@ -117,9 +117,10 @@ class _TimeoutManager:
             time.sleep(self._watchdog_interval.total_seconds())
 
             if not is_healthy:
-                print("TimeoutManager is stuck. Exiting.")
-                sys.exit(1)
-                # Needed becuase `sys.exit` is mocked in unit tests.
+                print("TimeoutManager is stuck. Exiting.", flush=True)
+                # sys.exit would only end this thread.
+                os._exit(1)
+                # Needed because `os._exit` is mocked in unit tests.
                 # If we don't return here, we don't break out of the loop.
                 return
 
