@@ -30,5 +30,9 @@ class _MonitoredPipe:
     def close(self) -> None:
         self._pipe.close()
 
+    @property
+    def connection(self) -> "Connection[object, object]":  # type: ignore
+        return self._pipe
+
     def closed(self) -> bool:
         return self._pipe.closed
