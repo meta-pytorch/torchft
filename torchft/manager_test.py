@@ -8,7 +8,7 @@ import concurrent
 import threading
 from contextlib import nullcontext
 from datetime import timedelta
-from typing import cast, Optional
+from typing import cast, Dict, Optional
 from unittest import skipUnless, TestCase
 from unittest.mock import create_autospec, MagicMock, patch, PropertyMock
 
@@ -18,6 +18,7 @@ from torch._C._distributed_c10d import ErrorType
 from torch.distributed import ReduceOp, TCPStore
 from torchft._torchft import QuorumResult
 from torchft.checkpointing._rwlock import RWLock
+from torchft.checkpointing.http_transport import HTTPTransport
 from torchft.checkpointing.transport import CheckpointTransport
 from torchft.manager import (
     _ManagedWork,
@@ -62,6 +63,7 @@ class TestManager(TestCase):
         init_sync: bool = True,
         max_retries: Optional[int] = None,
         pg: Optional[dist.ProcessGroup] = None,
+        env: Optional[Dict[str, str]] = None,
     ) -> Manager:
         if pg is None:
             pg = create_autospec(ProcessGroup)
@@ -80,6 +82,7 @@ class TestManager(TestCase):
                 "MASTER_PORT": self.store.port,
                 "RANK": "1",
                 "WORLD_SIZE": "2",
+                **(env or {}),
             },
         ):
             self.load_state_dict = MagicMock()
@@ -105,6 +108,32 @@ class TestManager(TestCase):
     def test_manager(self, client_mock: MagicMock) -> None:
         manager = self._create_manager()
         self.assertEqual(client_mock.call_count, 1)
+
+    @patch("torchft.manager.ManagerServer", autospec=True)
+    @patch("torchft.manager.ManagerClient", autospec=True)
+    def test_timeout_env_vars(
+        self, client_mock: MagicMock, server_mock: MagicMock
+    ) -> None:
+        server_mock.return_value.address.return_value = "dummy"
+        manager = self._create_manager(
+            timeout=timedelta(seconds=10),
+            env={
+                "RANK": "0",
+                "TORCHFT_LIGHTHOUSE": "dummy",
+                "TORCHFT_TIMEOUT_SEC": "30",
+                "TORCHFT_CONNECT_TIMEOUT_SEC": "40",
+            },
+        )
+
+        # the environment variables take precedence over the arguments
+        connect_timeout = timedelta(seconds=40)
+        self.assertEqual(
+            server_mock.call_args.kwargs["connect_timeout"], connect_timeout
+        )
+        client_mock.assert_called_once_with("dummy", connect_timeout=connect_timeout)
+        self.assertEqual(manager._state_dict_lock.timeout, 30)
+        transport = cast(HTTPTransport, manager._checkpoint_transport)
+        self.assertEqual(transport._timeout, timedelta(seconds=30))
 
     @skipUnless(HAS_RECONFIGURE, "requires native reconfiguration")
     @patch("torchft.manager.ManagerClient", autospec=True)
