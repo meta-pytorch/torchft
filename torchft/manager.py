@@ -239,9 +239,6 @@ class Manager:
         )
         self._replica_id = replica_id
 
-        # Protects state dict
-        self._state_dict_lock = RWLock(timeout=timeout.total_seconds())
-
         if load_state_dict and state_dict:
             self.register_state_dict_fn("default", load_state_dict, state_dict)
 
@@ -257,6 +254,9 @@ class Manager:
         self._connect_timeout: timedelta = get_timeout(
             os.environ.get(CONNECT_TIMEOUT_SEC_ENV, None), connect_timeout
         )
+
+        # Protects state dict
+        self._state_dict_lock = RWLock(timeout=self._timeout.total_seconds())
 
         self._replica_world_size_mode = world_size_mode
         self._init_sync = init_sync
@@ -276,7 +276,7 @@ class Manager:
 
         if checkpoint_transport is None:
             checkpoint_transport = HTTPTransport[Dict[str, T]](
-                timeout=timeout,
+                timeout=self._timeout,
                 num_chunks=0,
             )
 
@@ -327,7 +327,7 @@ class Manager:
                 store_addr=f"{store_addr}:{store_port}",
                 world_size=self._group_world_size,
                 heartbeat_interval=heartbeat_interval,
-                connect_timeout=connect_timeout,
+                connect_timeout=self._connect_timeout,
                 quorum_retries=self._quorum_retries,
             )
 
@@ -335,7 +335,7 @@ class Manager:
             self._store.set(REPLICA_ID_KEY, replica_id)
 
         addr = self._store.get(MANAGER_ADDR_KEY).decode("utf-8")
-        self._client = ManagerClient(addr, connect_timeout=connect_timeout)
+        self._client = ManagerClient(addr, connect_timeout=self._connect_timeout)
 
         replica_id = self._store.get(REPLICA_ID_KEY).decode("utf-8")
         self._logger = _ManagerLogger(
