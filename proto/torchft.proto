@@ -38,6 +38,7 @@ message QuorumMember {
   string replica_id = 1;
   string address = 2;
   string store_address = 3;
+  // -1 if the workers of the replica group are at different steps.
   int64 step = 4;
   uint64 world_size = 5;
   bool shrink_only = 6;
@@ -91,6 +92,7 @@ message ManagerQuorumResponse {
   repeated int64 recover_dst_replica_ranks = 4;
   string store_address = 5;
   // These are information for the replicas which are at the max step.
+  // max_step is -1 if no replica group has all of its workers at one step.
   int64 max_step = 6;
   optional int64 max_replica_rank = 7;
   int64 max_world_size = 8;

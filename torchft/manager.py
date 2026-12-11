@@ -47,7 +47,7 @@ from torchft.checkpointing import CheckpointTransport, HTTPTransport
 from torchft.checkpointing._rwlock import RWLock
 from torchft.futures import future_timeout
 from torchft.process_group import ProcessGroup, ReconfigureOptions
-from torchft.utils import get_stream_context, synchronize
+from torchft.utils import current_accelerator_type, get_stream_context, synchronize
 from torchft.work import _DummyWork
 
 IS_TRITON_AVAILABLE = True
@@ -215,6 +215,10 @@ class Manager:
                 ``torch.set_seed`` you should set this to False.
             max_retries: the maximum number of consecutive should_commit failures to allow
                 before raising an exception. If None, will retry indefinitely.
+                This includes a quorum in which no replica group has all of
+                its workers at one step to recover from: no replica group
+                participates and all commits fail, with an error on each
+                worker and a warning from the ManagerServer for each one.
             quorum_retries: the number of times to retry the quorum before crashing
         """
         if not getattr(pg, "supports_reconfigure", False):
@@ -442,6 +446,11 @@ class Manager:
 
         self.wait_quorum()
         num_participants: int = self.num_participants()
+        if num_participants == 0:
+            # No replica group participates in this quorum, e.g. if no replica
+            # group has a step. That is the same on every worker, so they all
+            # skip the allreduce.
+            return _DummyWork(tensor)
 
         if not self.is_participating():
             tensor.zero_()
@@ -578,6 +587,10 @@ class Manager:
         It's best practice to call this before the forwards pass of each step for
         performance as computing quorum may take some time.
 
+        The state dict must be written on, or joined into, the current stream
+        before this call: a checkpoint sent to a recovering peer waits only for
+        the work queued on this stream so far.
+
         Args:
             allow_heal: (experimental) whether to allow healing at the beginning of the step
                 If allow_heal is set, the manager will attempt to heal either
@@ -597,6 +610,16 @@ class Manager:
         # TODO: we should really be wrapping this whole section in a try-except
         # block to allow gracefully recovering from issues in PG setup and quorum.
 
+        # The state dict was last written on this thread's current stream (the
+        # previous step's optimizer step). A checkpoint for a recovering peer is
+        # sent from the quorum thread on the recovery stream, so mark where
+        # those writes end for the recovery stream to wait on.
+        state_dict_ready = (
+            torch.accelerator.current_stream().record_event()
+            if allow_heal and self._recovery_stream is not None
+            else None
+        )
+
         self._quorum_future = self._executor.submit(
             self._async_quorum,
             allow_heal=allow_heal,
@@ -607,6 +630,7 @@ class Manager:
                 if torch.accelerator.is_available()
                 else -1
             ),
+            state_dict_ready=state_dict_ready,
         )
         if not self._use_async_quorum:
             self.wait_quorum()
@@ -647,6 +671,7 @@ class Manager:
         shrink_only: bool,
         quorum_timeout: timedelta,
         curr_device: int,
+        state_dict_ready: Optional[torch.Event] = None,
     ) -> None:
         torch.multiprocessing._set_thread_name("torchft_quorum")
 
@@ -696,6 +721,20 @@ class Manager:
             ):
                 self._participating_replica_rank = None
 
+        if max_step < 0:
+            # No replica group has all of its workers at one step, see NO_STEP
+            # in manager.rs, so there is no state to train on or recover from.
+            # Nothing participates and the step fails: should_commit votes no
+            # and raises after max_retries.
+            self._participating_replica_rank = None
+            self._participating_replica_world_size = 0
+            self.report_error(
+                RuntimeError(
+                    f"no replica group has all of its workers at one step "
+                    f"({max_step=}), this worker is at step {self._step}"
+                )
+            )
+
         if quorum_id != self._quorum_id:
             self.quorum_logger.info(
                 "",
@@ -743,9 +782,28 @@ class Manager:
             with get_stream_context(recovery_stream):
                 try:
                     if quorum.recover_dst_replica_ranks:
+                        if recovery_stream is not None and state_dict_ready is not None:
+                            # Order the send after the training stream's writes
+                            # to the state dict (recorded in start_quorum).
+                            recovery_stream.wait_event(state_dict_ready)
                         self._logger.info(
                             f"peers need recovery from us {quorum.recover_dst_replica_ranks}"
                         )
+                        # The checkpoint is sent as the state of max_step, so
+                        # this worker must be at max_step. The workers of a
+                        # replica group can be at different steps, e.g. if
+                        # only some of them recovered.
+                        #
+                        # As for any send that fails, the peer only sees its
+                        # fetch time out. Its timeout is the timeout of the
+                        # commit vote, so the commit vote of another worker in
+                        # the peer's replica group can time out first, with a
+                        # TimeoutError.
+                        if self._step != max_step:
+                            raise RuntimeError(
+                                f"not sending the checkpoint for {max_step=}, "
+                                f"this worker is at step {self._step}"
+                            )
                         with torch.profiler.record_function(
                             "torchft::manager::_checkpoint_transport::send_checkpoint"
                         ):
@@ -762,6 +820,15 @@ class Manager:
                         self._logger.info(
                             f"healing required, fetching checkpoint metadata from {recover_src_manager_address=} {max_step=}"
                         )
+                        if max_step < self._step:
+                            # e.g. the workers of this replica group were at
+                            # different steps, see NO_STEP in manager.rs. The
+                            # steps after max_step are lost, so this is an
+                            # error and not a warning.
+                            self._logger.error(
+                                f"recovering to an older step {max_step=}, "
+                                f"this worker is at step {self._step}"
+                            )
                         primary_client = ManagerClient(
                             recover_src_manager_address,
                             connect_timeout=self._connect_timeout,
@@ -1072,6 +1139,9 @@ class _ManagerLogger:
     def warn(self, msg: str) -> None:
         self._logger.warn(f"{self.prefix()} {msg}")
 
+    def error(self, msg: str) -> None:
+        self._logger.error(f"{self.prefix()} {msg}")
+
     def exception(self, msg: str) -> None:
         self._logger.exception(f"{self.prefix()} {msg}")
 
@@ -1357,12 +1427,13 @@ class _ManagedWork(dist._Work):
     def synchronize(self) -> None:
         self._assert_same_stream()
 
-        if torch.cuda.is_available():
+        # The default c10d ``Work.block_current_stream()`` blocks the stream
+        # with a CUDA spin kernel, so only CUDA blocks the stream here. Other
+        # accelerators and CPU only set up the future callback chain, whose
+        # callbacks wait on the work in the stream context.
+        if current_accelerator_type() == "cuda":
             self.block_current_stream()
-        elif torch.xpu.is_available():
-            self._set_future_callback()
         else:
-            # No stream dependencies need to be set
             self._set_future_callback()
 
     def get_future(

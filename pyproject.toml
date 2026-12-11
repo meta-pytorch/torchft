@@ -4,11 +4,10 @@ build-backend = "maturin"
 
 [project]
 name = "torchft"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: Implementation :: PyPy",
 ]
 dynamic = ["version"]
 readme = "README.md"
@@ -20,9 +19,9 @@ dependencies = [
 ]
 
 [project.urls]
-Documentation = "https://docs.pytorch.org/torchft"
-Repository = "https://github.com/pytorch/torchft"
-Issues = "https://github.com/pytorch/torchft/issues"
+Documentation = "https://meta-pytorch.org/torchft/"
+Repository = "https://github.com/meta-pytorch/torchft"
+Issues = "https://github.com/meta-pytorch/torchft/issues"
 
 [project.optional-dependencies]
 dev = [

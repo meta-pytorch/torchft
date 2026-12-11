@@ -13,6 +13,7 @@ import torch
 from torch.futures import Future
 from torchft.futures import (
     _TIMEOUT_MANAGER,
+    _TimeoutManager,
     context_timeout,
     future_timeout,
     future_wait,
@@ -92,17 +93,21 @@ class FuturesTest(TestCase):
         # the timer is cancelled even though the block raised
         loop.call_later.return_value.cancel.assert_called_once_with()
 
-    @skipUnless(torch.cuda.is_available(), "CUDA is required for this test")
+    @skipUnless(torch.accelerator.is_available(), "no accelerator is available")
     def test_stream_timeout(self) -> None:
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
+
+        # callback runs on the timeout manager's event loop thread, where
+        # self.fail() would only be logged, so record the call and assert below
+        timed_out: list[None] = []
 
         def callback() -> None:
-            self.fail()
+            timed_out.append(None)
 
         stream_timeout(callback, timeout=timedelta(seconds=0.01))
 
         # make sure event completes
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
         # make sure that event is deleted on the deletion queue
         item = _TIMEOUT_MANAGER._del_queue.get(timeout=10.0)
@@ -110,6 +115,18 @@ class FuturesTest(TestCase):
         del item
 
         self.assertEqual(_TIMEOUT_MANAGER._clear_del_queue(), 1)
+        self.assertEqual(timed_out, [], "the event was not complete at the timeout")
+
+    def test_clear_del_queue(self) -> None:
+        manager = _TimeoutManager()
+        manager._del_queue.put(torch.Event(device="cpu"))
+        self.assertEqual(manager._clear_del_queue(), 1)
+
+        # an item referenced elsewhere must be detected
+        event = torch.Event(device="cpu")
+        manager._del_queue.put(event)
+        with self.assertRaisesRegex(AssertionError, "other references"):
+            manager._clear_del_queue()
 
     # Test that when a timeout handle gets stuck, `sys.exit(1)` is called
     @patch("sys.exit")
