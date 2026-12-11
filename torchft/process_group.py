@@ -27,7 +27,7 @@ import warnings
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
-from multiprocessing.connection import Connection
+from multiprocessing.connection import Connection, wait as wait_for_connections
 from typing import (
     Any,
     Callable,
@@ -1549,6 +1549,8 @@ class ProcessGroupBaby(ProcessGroup):
         self._pipe: Optional[_MonitoredPipe] = None
         self._future_pipe: Optional[_MonitoredPipe] = None
         self._future_thread: Optional[threading.Thread] = None
+        # Closing this wakes the Future listener thread during shutdown.
+        self._future_stop: Optional["Connection[object, object]"] = None  # type: ignore
         self._futures: Dict[int, _FutureMetadata] = {}
         self._futures_lock = threading.Lock()
 
@@ -1572,21 +1574,36 @@ class ProcessGroupBaby(ProcessGroup):
         if self._pipe is not None:
             self._pipe.close()
 
-        future_pipe = self._future_pipe
-        if future_pipe is not None:
-            # wait for the future thread to exit and then close the queue
-            future_pipe.close()
+        try:
+            future_pipe = self._future_pipe
+            if future_pipe is not None:
+                future_stop = self._future_stop
+                future_thread = self._future_thread
+                assert future_stop is not None
+                assert future_thread is not None
 
-            future_thread = self._future_thread
-            assert future_thread is not None
-
-            future_thread.join(timeout=self._timeout)
-            if future_thread.is_alive():
-                raise RuntimeError("future thread did not exit")
-
-        # Kill after closing queues to avoid log spam.
-        if self._p is not None:
-            self._p.kill()
+                # Wake the future thread and wait for it to exit before closing
+                # the queue it reads from. Closing the queue from this thread
+                # does not wake a poll() that is already running in the future
+                # thread. Write a byte before closing ``future_stop``: closing
+                # it alone does not wake the thread if a forked child (e.g. a
+                # DataLoader worker) still holds the write end.
+                try:
+                    future_stop.send_bytes(b"\x01")
+                except (OSError, ValueError):
+                    # Already closed, or the future thread already exited.
+                    pass
+                future_stop.close()
+                try:
+                    future_thread.join(timeout=self._timeout)
+                    if future_thread.is_alive():
+                        raise RuntimeError("future thread did not exit")
+                finally:
+                    future_pipe.close()
+        finally:
+            # Kill after closing queues to avoid log spam.
+            if self._p is not None:
+                self._p.kill()
 
     def reconfigure(self, opts: ReconfigureOptions) -> Work:
         rendezvous = _rendezvous(opts, self._handle_id())
@@ -1626,9 +1643,10 @@ class ProcessGroupBaby(ProcessGroup):
         # this lock needs to be held when manipulating _futures
         self._futures_lock = threading.Lock()
         self._futures = {}
+        future_stop_recv, self._future_stop = ctx.Pipe(duplex=False)
         self._future_thread = threading.Thread(
             target=self._future_handler,
-            args=(future_local,),
+            args=(future_local, future_stop_recv),
             daemon=True,
         )
         self._future_thread.start()
@@ -1777,14 +1795,24 @@ class ProcessGroupBaby(ProcessGroup):
             req_pipe.send(e)
             raise
 
-    def _future_handler(self, future_pipe: _MonitoredPipe) -> None:
+    def _future_handler(
+        self,
+        future_pipe: _MonitoredPipe,
+        stop: "Connection[object, object]",  # type: ignore
+    ) -> None:
         try:
             while True:
+                # Wait for a result, or for shutdown() to close the other end
+                # of ``stop``.
+                ready = wait_for_connections([future_pipe.connection, stop])
+                if stop in ready:
+                    break
+
                 try:
-                    cmd = future_pipe.recv(timedelta(seconds=10))
+                    cmd = future_pipe.recv(0)
                 except TimeoutError:
                     continue
-                except OSError:
+                except (OSError, EOFError):
                     # subprocess exited
                     break
 
@@ -1811,6 +1839,8 @@ class ProcessGroupBaby(ProcessGroup):
                         raise ValueError(f"unknown mode {mode}")
         except Exception as e:
             logger.exception(f"got unexpected error in future handler: {e}")
+        finally:
+            stop.close()
 
     def _get_future(self, op_id: int, stream: Optional[torch.Stream]) -> Future[object]:
         with self._futures_lock:
