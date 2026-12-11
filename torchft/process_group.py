@@ -1574,27 +1574,36 @@ class ProcessGroupBaby(ProcessGroup):
         if self._pipe is not None:
             self._pipe.close()
 
-        future_pipe = self._future_pipe
-        if future_pipe is not None:
-            future_stop = self._future_stop
-            future_thread = self._future_thread
-            assert future_stop is not None
-            assert future_thread is not None
+        try:
+            future_pipe = self._future_pipe
+            if future_pipe is not None:
+                future_stop = self._future_stop
+                future_thread = self._future_thread
+                assert future_stop is not None
+                assert future_thread is not None
 
-            # Wake the future thread and wait for it to exit before closing
-            # the queue it reads from. Closing the queue from this thread does
-            # not wake a poll() that is already running in the future thread.
-            future_stop.close()
-            try:
-                future_thread.join(timeout=self._timeout)
-                if future_thread.is_alive():
-                    raise RuntimeError("future thread did not exit")
-            finally:
-                future_pipe.close()
-
-        # Kill after closing queues to avoid log spam.
-        if self._p is not None:
-            self._p.kill()
+                # Wake the future thread and wait for it to exit before closing
+                # the queue it reads from. Closing the queue from this thread
+                # does not wake a poll() that is already running in the future
+                # thread. Write a byte before closing ``future_stop``: closing
+                # it alone does not wake the thread if a forked child (e.g. a
+                # DataLoader worker) still holds the write end.
+                try:
+                    future_stop.send_bytes(b"\x01")
+                except (OSError, ValueError):
+                    # Already closed, or the future thread already exited.
+                    pass
+                future_stop.close()
+                try:
+                    future_thread.join(timeout=self._timeout)
+                    if future_thread.is_alive():
+                        raise RuntimeError("future thread did not exit")
+                finally:
+                    future_pipe.close()
+        finally:
+            # Kill after closing queues to avoid log spam.
+            if self._p is not None:
+                self._p.kill()
 
     def reconfigure(self, opts: ReconfigureOptions) -> Work:
         rendezvous = _rendezvous(opts, self._handle_id())
@@ -1803,7 +1812,7 @@ class ProcessGroupBaby(ProcessGroup):
                     cmd = future_pipe.recv(0)
                 except TimeoutError:
                     continue
-                except OSError:
+                except (OSError, EOFError):
                     # subprocess exited
                     break
 
