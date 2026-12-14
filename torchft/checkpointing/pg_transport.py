@@ -182,6 +182,13 @@ class PGTransport(CheckpointTransport[T]):
         state_dict: if specified this function will be called to do an inplace
             receive into the returned state_dict. This is much faster than
             having to allocate new tensors and transferring them to the CPU.
+        chunked_live_recv: opt in to the chunked receiver for a live
+            ``state_dict`` target. Fresh device buffers are used and each chunk
+            is D2D-copied into the live tensors as it arrives. This is for
+            backends that reject receiving into allocator-unsafe live storage.
+        gpu_resident_recv: opt in to keeping non-live received tensors on the
+            device. The default is to offload them to CPU so the peak GPU
+            footprint stays bounded by roughly two chunks.
     """
 
     def __init__(
@@ -190,18 +197,17 @@ class PGTransport(CheckpointTransport[T]):
         timeout: timedelta,
         device: torch.device,
         state_dict: Optional[Callable[[], object]] = None,
+        *,
+        chunked_live_recv: bool = False,
+        gpu_resident_recv: bool = False,
     ) -> None:
         self._work: list[Work] = []
         self._pg = pg
         self._timeout = timeout
         self._device = device
         self._state_dict = state_dict
-        # Live receive target for the chunked receiver: when set (see
-        # set_live_state_dict), each received chunk is D2D-copied into these
-        # live tensors as it arrives instead of staging the whole state in
-        # device buffers. Kept in a separate slot from ``_state_dict`` because
-        # the two paths have different semantics (inplace recv vs. live apply).
-        self._live_state_dict: Optional[Callable[[], object]] = None
+        self._chunked_live_recv = chunked_live_recv
+        self._gpu_resident_recv = gpu_resident_recv
 
     def metadata(self) -> str:
         return "<n/a>"
@@ -209,22 +215,12 @@ class PGTransport(CheckpointTransport[T]):
     def disallow_checkpoint(self) -> None:
         pass
 
-    def set_live_state_dict(self, state_dict: Callable[[], object]) -> None:
-        """
-        Provide a live receive target so each received chunk is copied into the
-        live tensors as soon as it arrives (see ``_drain_chunk``).
-
-        The returned tree must be structurally identical to the state dict the
-        sender exports (same KeyPaths). This is optional: when it is not set,
-        received chunks are returned as fresh device buffers and the caller
-        copies them into the live tensors during apply.
-        """
-        self._live_state_dict = state_dict
-
     @staticmethod
     def _recv_chunk_bytes() -> int:
         """Chunk size for the batched receiver (bounded by 1MB..16GB)."""
-        chunk_bytes = int(os.environ.get("TORCHFT_RECV_CHUNK_BYTES", str(1000 * 1024 * 1024)))
+        chunk_bytes = int(
+            os.environ.get("TORCHFT_RECV_CHUNK_BYTES", str(1000 * 1024 * 1024))
+        )
         if not (1024 * 1024) <= chunk_bytes <= (16 * 1024 * 1024 * 1024):
             raise ValueError(
                 f"TORCHFT_RECV_CHUNK_BYTES must be in [1MB, 16GB], got {chunk_bytes}"
@@ -271,6 +267,121 @@ class PGTransport(CheckpointTransport[T]):
             for w in work:
                 w.wait(wait_timeout)
 
+    @staticmethod
+    def _validate_live_leaves(
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+    ) -> None:
+        """Validate all live targets before posting any irecv or mutating state."""
+        for pos, m, _, _ in tensor_metas:
+            target = live_leaves.get(meta.paths[pos])
+            if not isinstance(target, torch.Tensor):
+                continue
+            local = target.to_local() if isinstance(target, DTensor) else target
+            if local.dtype != m.dtype:
+                raise ValueError(
+                    f"live checkpoint tensor dtype mismatch at {meta.paths[pos]}: "
+                    f"received {m.dtype}, live {local.dtype}"
+                )
+            if local.shape != m.shape:
+                raise ValueError(
+                    f"live checkpoint tensor shape mismatch at {meta.paths[pos]}: "
+                    f"received {tuple(m.shape)}, live {tuple(local.shape)}"
+                )
+
+    def _validate_inplace_storage(
+        self,
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+    ) -> None:
+        for pos, m, _, _ in tensor_metas:
+            target = live_leaves.get(meta.paths[pos])
+            local = target.to_local() if isinstance(target, DTensor) else target
+            if (
+                isinstance(local, torch.Tensor)
+                and local.device.type == self._device.type
+                and local.untyped_storage().nbytes() != m.nbytes
+            ):
+                raise ValueError(
+                    f"inplace tensor storage size mismatch at {meta.paths[pos]}: "
+                    f"received {m.nbytes}, live {local.untyped_storage().nbytes()}"
+                )
+
+    def _finish_non_live(
+        self, base: torch.Tensor, is_dt: bool, spec: Optional[_DTensorSpec]
+    ) -> object:
+        if self._gpu_resident_recv:
+            return DTensor(base, spec, requires_grad=False) if is_dt else base
+        cpu_base = base.cpu()
+        return DTensor(cpu_base, spec, requires_grad=False) if is_dt else cpu_base
+
+    def _recv_inplace(
+        self,
+        src_rank: int,
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+        timeout: timedelta,
+    ) -> T:
+        # Validate storage sizes before posting any irecv so a mismatch cannot
+        # leave dangling receives or partially written live tensors.
+        self._validate_inplace_storage(meta, tensor_metas, live_leaves)
+
+        results: list[object] = [None] * len(meta.paths)
+        for pos, v in enumerate(meta.non_tensor_leaves):
+            if not isinstance(v, (_TensorMeta, _DTensorMeta)):
+                results[pos] = v
+
+        inplace_works: list[tuple[Work, int, object]] = []
+        fresh_works: list[
+            tuple[Work, int, torch.Tensor, _TensorMeta, bool, Optional[_DTensorSpec]]
+        ] = []
+        seq = 0
+        for pos, m, is_dt, spec in tensor_metas:
+            target = live_leaves.get(meta.paths[pos])
+            local = target.to_local() if isinstance(target, DTensor) else target
+            if (
+                isinstance(local, torch.Tensor)
+                and local.device.type == self._device.type
+            ):
+                t = _cast_tensor(local, torch.uint8)
+                assert t.nbytes == m.nbytes, (
+                    "inplace tensor storage must be the same size"
+                )
+                inplace_works.append(
+                    (self._pg.recv([t], src_rank, tag=3 + seq), pos, target)
+                )
+            else:
+                t = torch.empty(m.nbytes, dtype=torch.uint8, device=self._device)
+                fresh_works.append(
+                    (
+                        self._pg.recv([t], src_rank, tag=3 + seq),
+                        pos,
+                        t,
+                        m,
+                        is_dt,
+                        spec,
+                    )
+                )
+            seq += 1
+
+        for w, pos, target in inplace_works:
+            w.wait(timeout)
+            results[pos] = target
+        for w, pos, t, m, is_dt, spec in fresh_works:
+            w.wait(timeout)
+            base = torch.as_strided(
+                t.view(m.dtype),
+                size=m.shape,
+                stride=m.stride,
+                storage_offset=m.storage_offset,
+            )
+            results[pos] = self._finish_non_live(base, is_dt, spec)
+
+        return tree_unflatten(results, meta.treespec)
+
     def _drain_chunk(
         self,
         works: list[Work],
@@ -293,91 +404,32 @@ class PGTransport(CheckpointTransport[T]):
             target = live_leaves.get(paths[pos])
             if isinstance(target, torch.Tensor):
                 local = target.to_local() if isinstance(target, DTensor) else target
-                if base.dtype != local.dtype:
-                    raise ValueError(
-                        f"live checkpoint tensor dtype mismatch at {paths[pos]}: "
-                        f"received {base.dtype}, live {local.dtype}"
-                    )
-                if base.shape != local.shape:
-                    raise ValueError(
-                        f"live checkpoint tensor shape mismatch at {paths[pos]}: "
-                        f"received {tuple(base.shape)}, live {tuple(local.shape)}"
-                    )
-                local.copy_(base)
+                with torch.no_grad():
+                    local.copy_(base)
                 # Return the live leaf itself (a DTensor stays a DTensor) so the
-                # recovered tree keeps the exact structure the sender exported,
-                # matching the transport contract for the non-live path.
+                # recovered tree keeps the exact structure the sender exported.
                 results[pos] = target
                 # The D2D copy above is async; keep this chunk's storage from
                 # being reused until the copy has drained on the current stream.
-                # Only relevant on an accelerator (CPU copies are synchronous).
                 if t.device.type != "cpu":
                     t.record_stream(torch.accelerator.current_stream())
             else:
-                results[pos] = (
-                    DTensor(base, spec, requires_grad=False) if is_dt else base
-                )
+                results[pos] = self._finish_non_live(base, is_dt, spec)
 
-    def recv_checkpoint(
+    def _recv_chunked(
         self,
         src_rank: int,
-        metadata: str,
-        step: int,
-        timeout: Optional[timedelta] = None,
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+        timeout: timedelta,
     ) -> T:
-        """Receive a checkpoint, using the constructor timeout if timeout is None."""
-        wait_timeout: timedelta = self._timeout if timeout is None else timeout
-
-        # If a live state_dict was injected (see set_live_state_dict), each
-        # chunk is copied into those live tensors as it arrives instead of
-        # staging the whole state in device buffers. The live tree must be
-        # structurally identical to the tree the sending manager exported.
-        # Honor both entry points: set_live_state_dict() is explicit, while the
-        # constructor's state_dict= argument is the pre-existing inplace contract.
-        live_provider = self._live_state_dict or self._state_dict
-        live_target = live_provider() if live_provider else None
-        live_leaves: dict[KeyPath, object] = (
-            dict(tree_flatten_with_path(live_target)[0]) if live_target is not None else {}
-        )
-
-        len_t = torch.zeros(1, dtype=torch.int64, device=self._device)
-        self._pg.recv([len_t], src_rank, tag=1).wait(wait_timeout)
-        length = cast(int, len_t.item())
-
-        assert length > 0, f"invalid metadata length {length=}"
-
-        buf = torch.empty(length, dtype=torch.uint8, device=self._device)
-        self._pg.recv([buf], src_rank, tag=2).wait(wait_timeout)
-
-        meta: _StateDictMeta = pickle.loads(buf.cpu().numpy().tobytes())
-        assert meta.step == step
-
-        # Batch-receive straight into freshly allocated device buffers: post
-        # all irecvs for a chunk in one tight loop (a P2P send only completes
-        # once its matching irecv is posted, so dense posting lets the sender
-        # run at fabric bandwidth), then wait for the recvs and rebuild the
-        # tensors. Chunks are bounded by TORCHFT_RECV_CHUNK_BYTES (default
-        # 1GB) so the peak device footprint is ~2 chunks instead of the whole
-        # state, and a lookahead chunk is posted before the previous one is
-        # waited so the sender never stalls across chunk boundaries. Buffers
-        # stay on device (no .cpu() D2H round-trip); when live tensors are
-        # available they are D2D-copied per chunk (freeing each buffer right
-        # after), otherwise the caller copies them into the live tensors with a
-        # fast D2D copy during apply. Inplace recv into live training tensors
-        # is NOT used: some backends reject receiving into allocator-unsafe
-        # (live) storage, so fresh buffers (alloc-serial) are the safe fast
-        # path.
-        chunk_bytes = PGTransport._recv_chunk_bytes()
         results: list[object] = [None] * len(meta.paths)
-        tensor_metas: list[tuple] = []  # (pos, m, is_dt, spec) in tag order
         for pos, v in enumerate(meta.non_tensor_leaves):
-            if isinstance(v, _DTensorMeta):
-                tensor_metas.append((pos, v.local, True, v.spec))
-            elif isinstance(v, _TensorMeta):
-                tensor_metas.append((pos, v, False, None))
-            else:
+            if not isinstance(v, (_TensorMeta, _DTensorMeta)):
                 results[pos] = v
 
+        chunk_bytes = PGTransport._recv_chunk_bytes()
         chunks: list[list[tuple]] = []
         cur: list[tuple] = []
         cur_bytes = 0
@@ -412,7 +464,7 @@ class PGTransport(CheckpointTransport[T]):
                     results,
                     meta.paths,
                     live_leaves,
-                    wait_timeout,
+                    timeout,
                 )
             prev_works, prev_bufs, prev_chunk = works, bufs, chunk
         if prev_works:
@@ -423,7 +475,60 @@ class PGTransport(CheckpointTransport[T]):
                 results,
                 meta.paths,
                 live_leaves,
-                wait_timeout,
+                timeout,
             )
 
         return tree_unflatten(results, meta.treespec)
+
+    def recv_checkpoint(
+        self,
+        src_rank: int,
+        metadata: str,
+        step: int,
+        timeout: Optional[timedelta] = None,
+    ) -> T:
+        """Receive a checkpoint, using the constructor timeout if timeout is None."""
+        wait_timeout: timedelta = self._timeout if timeout is None else timeout
+
+        # The constructor's state_dict= contract is a true in-place receive by
+        # default. chunked_live_recv=True opts into fresh device buffers plus a
+        # per-chunk D2D copy, for backends that reject receiving into live
+        # storage. Without a live target the chunked receiver offloads each
+        # chunk to CPU (unless gpu_resident_recv is enabled) so the peak GPU
+        # footprint is roughly two chunks rather than the whole state dict.
+        live_target = self._state_dict() if self._state_dict else None
+        live_leaves: dict[KeyPath, object] = (
+            dict(tree_flatten_with_path(live_target)[0])
+            if live_target is not None
+            else {}
+        )
+
+        len_t = torch.zeros(1, dtype=torch.int64, device=self._device)
+        self._pg.recv([len_t], src_rank, tag=1).wait(wait_timeout)
+        length = cast(int, len_t.item())
+
+        assert length > 0, f"invalid metadata length {length=}"
+
+        buf = torch.empty(length, dtype=torch.uint8, device=self._device)
+        self._pg.recv([buf], src_rank, tag=2).wait(wait_timeout)
+
+        meta: _StateDictMeta = pickle.loads(buf.cpu().numpy().tobytes())
+        assert meta.step == step
+
+        tensor_metas: list[tuple] = []  # (pos, m, is_dt, spec) in tag order
+        for pos, v in enumerate(meta.non_tensor_leaves):
+            if isinstance(v, _DTensorMeta):
+                tensor_metas.append((pos, v.local, True, v.spec))
+            elif isinstance(v, _TensorMeta):
+                tensor_metas.append((pos, v, False, None))
+
+        # Validate every live target before posting any irecv or mutating state.
+        self._validate_live_leaves(meta, tensor_metas, live_leaves)
+
+        if live_target is not None and not self._chunked_live_recv:
+            return self._recv_inplace(
+                src_rank, meta, tensor_metas, live_leaves, wait_timeout
+            )
+        return self._recv_chunked(
+            src_rank, meta, tensor_metas, live_leaves, wait_timeout
+        )

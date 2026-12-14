@@ -101,7 +101,7 @@ class PGTransportTest(TestCase):
 
 @skipIf(sys.platform == "darwin", "not passing on mac")
 class PGTransportLiveTest(TestCase):
-    """Tests for the chunked receiver's live-apply path (set_live_state_dict)."""
+    """Tests for the in-place and chunked live-apply receive paths."""
 
     def setUp(self) -> None:
         # make_state_dict() builds a DeviceMesh, which needs a process group.
@@ -132,25 +132,31 @@ class PGTransportLiveTest(TestCase):
         self,
         expected: dict[str, object],
         live: Optional[dict[str, object]] = None,
+        *,
+        chunked_live_recv: bool = False,
+        send_timeout: Optional[timedelta] = None,
     ) -> dict[str, object]:
         sender = PGTransport[dict[str, object]](
             self.pgs[0], timeout=timedelta(seconds=10), device=torch.device("cpu")
         )
         receiver = PGTransport[dict[str, object]](
-            self.pgs[1], timeout=timedelta(seconds=10), device=torch.device("cpu")
+            self.pgs[1],
+            timeout=timedelta(seconds=10),
+            device=torch.device("cpu"),
+            state_dict=(lambda: live) if live is not None else None,
+            chunked_live_recv=chunked_live_recv,
         )
-        if live is not None:
-            receiver.set_live_state_dict(lambda: live)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             sent = executor.submit(
-                sender.send_checkpoint, [1], 1, expected, None
+                sender.send_checkpoint, [1], 1, expected, send_timeout
             )
             got = receiver.recv_checkpoint(0, sender.metadata(), 1, None)
             sent.result(timeout=10)
         return got
 
-    def test_live_apply_roundtrip(self) -> None:
+    def test_inplace_state_dict_roundtrip(self) -> None:
+        """state_dict= keeps the true in-place receive path by default."""
         device: torch.device = torch.device("cpu")
         live = make_state_dict(device)
         expected = make_state_dict(device)
@@ -158,7 +164,18 @@ class PGTransportLiveTest(TestCase):
         got = self._roundtrip(expected, live)
 
         assertStateDictEqual(self, got, expected)
-        # Live D2D apply: returned leaves must be the very same live tensors.
+        self.assertIs(got["rank"], live["rank"])
+        self.assertIs(got["dtensor"], live["dtensor"])
+
+    def test_chunked_live_apply_roundtrip(self) -> None:
+        """chunked_live_recv=True copies into the same live tensors."""
+        device: torch.device = torch.device("cpu")
+        live = make_state_dict(device)
+        expected = make_state_dict(device)
+
+        got = self._roundtrip(expected, live, chunked_live_recv=True)
+
+        assertStateDictEqual(self, got, expected)
         self.assertIs(got["rank"], live["rank"])
         self.assertIs(got["dtensor"], live["dtensor"])
 
@@ -168,7 +185,7 @@ class PGTransportLiveTest(TestCase):
         del live["rank"]  # receiver tree has no "rank": must fall back to fresh buffer
         expected = make_state_dict(device)
 
-        got = self._roundtrip(expected, live)
+        got = self._roundtrip(expected, live, chunked_live_recv=True)
 
         assertStateDictEqual(self, got, expected)
         self.assertNotIsInstance(got["rank"], type(None))
@@ -183,7 +200,9 @@ class PGTransportLiveTest(TestCase):
             "b": torch.randn(512 * 1024),
             "c": torch.randn(512 * 1024),
         }
-        with mock.patch.dict(os.environ, {"TORCHFT_RECV_CHUNK_BYTES": str(1024 * 1024)}):
+        with mock.patch.dict(
+            os.environ, {"TORCHFT_RECV_CHUNK_BYTES": str(1024 * 1024)}
+        ):
             got = self._roundtrip(expected)
         assertStateDictEqual(self, got, expected)
 
@@ -217,7 +236,12 @@ class PGTransportLiveTest(TestCase):
             "rank": torch.tensor([1, 2], device=device),  # wrong shape
         }
         with self.assertRaisesRegex(ValueError, "shape mismatch"):
-            self._roundtrip(expected, live)
+            self._roundtrip(
+                expected,
+                live,
+                chunked_live_recv=True,
+                send_timeout=timedelta(milliseconds=200),
+            )
 
     def test_live_dtype_mismatch_guard(self) -> None:
         device: torch.device = torch.device("cpu")
@@ -228,7 +252,12 @@ class PGTransportLiveTest(TestCase):
             "rank": torch.tensor([1, 2, 3], dtype=torch.int64, device=device),
         }
         with self.assertRaisesRegex(ValueError, "dtype mismatch"):
-            self._roundtrip(expected, live)
+            self._roundtrip(
+                expected,
+                live,
+                chunked_live_recv=True,
+                send_timeout=timedelta(milliseconds=200),
+            )
 
 
 @skipIf(sys.platform == "darwin", "not passing on mac")
