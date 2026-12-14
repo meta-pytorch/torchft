@@ -179,6 +179,34 @@ class PGTransportLiveTest(TestCase):
         self.assertIs(got["rank"], live["rank"])
         self.assertIs(got["dtensor"], live["dtensor"])
 
+    def test_inplace_state_dict_requires_grad(self) -> None:
+        """Default in-place receive works for requires_grad=True leaf params."""
+        device: torch.device = torch.device("cpu")
+        live = make_state_dict(device)
+        live["rank"] = torch.nn.Parameter(torch.randn(3))
+        expected = make_state_dict(device)
+        expected["rank"] = torch.nn.Parameter(torch.randn(3))
+
+        got = self._roundtrip(expected, live)
+
+        assertStateDictEqual(self, got, expected)
+        self.assertIs(got["rank"], live["rank"])
+        self.assertTrue(got["rank"].requires_grad)
+
+    def test_chunked_live_apply_requires_grad(self) -> None:
+        """Chunked live copy works for requires_grad=True leaf params."""
+        device: torch.device = torch.device("cpu")
+        live = make_state_dict(device)
+        live["rank"] = torch.nn.Parameter(torch.randn(3))
+        expected = make_state_dict(device)
+        expected["rank"] = torch.nn.Parameter(torch.randn(3))
+
+        got = self._roundtrip(expected, live, chunked_live_recv=True)
+
+        assertStateDictEqual(self, got, expected)
+        self.assertIs(got["rank"], live["rank"])
+        self.assertTrue(got["rank"].requires_grad)
+
     def test_live_apply_missing_leaf_fallback(self) -> None:
         device: torch.device = torch.device("cpu")
         live = make_state_dict(device)
