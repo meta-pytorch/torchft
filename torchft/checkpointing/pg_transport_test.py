@@ -15,7 +15,7 @@ from unittest import mock, skipIf, skipUnless, TestCase
 import torch
 from parameterized import parameterized
 from torch.distributed import TCPStore
-from torchft.checkpointing.pg_transport import PGTransport
+from torchft.checkpointing.pg_transport import _cast_tensor, PGTransport
 from torchft.checkpointing.transport import CheckpointTransport
 from torchft.checkpointing.transport_test import (
     assertStateDictEqual,
@@ -134,6 +134,7 @@ class PGTransportLiveTest(TestCase):
         live: Optional[dict[str, object]] = None,
         *,
         chunked_live_recv: bool = False,
+        gpu_resident_recv: bool = False,
         send_timeout: Optional[timedelta] = None,
     ) -> dict[str, object]:
         sender = PGTransport[dict[str, object]](
@@ -145,6 +146,7 @@ class PGTransportLiveTest(TestCase):
             device=torch.device("cpu"),
             state_dict=(lambda: live) if live is not None else None,
             chunked_live_recv=chunked_live_recv,
+            gpu_resident_recv=gpu_resident_recv,
         )
 
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -155,10 +157,18 @@ class PGTransportLiveTest(TestCase):
             sent.result(timeout=10)
         return got
 
+    def _zero_live_state_dict(self, state_dict: dict[str, object]) -> None:
+        """Make destination contents differ from the sender's so writes are observable."""
+        with torch.no_grad():
+            for value in state_dict.values():
+                if isinstance(value, torch.Tensor):
+                    value.zero_()
+
     def test_inplace_state_dict_roundtrip(self) -> None:
         """state_dict= keeps the true in-place receive path by default."""
         device: torch.device = torch.device("cpu")
         live = make_state_dict(device)
+        self._zero_live_state_dict(live)
         expected = make_state_dict(device)
 
         got = self._roundtrip(expected, live)
@@ -171,6 +181,7 @@ class PGTransportLiveTest(TestCase):
         """chunked_live_recv=True copies into the same live tensors."""
         device: torch.device = torch.device("cpu")
         live = make_state_dict(device)
+        self._zero_live_state_dict(live)
         expected = make_state_dict(device)
 
         got = self._roundtrip(expected, live, chunked_live_recv=True)
@@ -183,9 +194,10 @@ class PGTransportLiveTest(TestCase):
         """Default in-place receive works for requires_grad=True leaf params."""
         device: torch.device = torch.device("cpu")
         live = make_state_dict(device)
-        live["rank"] = torch.nn.Parameter(torch.randn(3))
+        live["rank"] = torch.nn.Parameter(torch.zeros(3))
+        self._zero_live_state_dict(live)
         expected = make_state_dict(device)
-        expected["rank"] = torch.nn.Parameter(torch.randn(3))
+        expected["rank"] = torch.nn.Parameter(torch.tensor([1.0, 2.0, 3.0]))
 
         got = self._roundtrip(expected, live)
 
@@ -197,9 +209,10 @@ class PGTransportLiveTest(TestCase):
         """Chunked live copy works for requires_grad=True leaf params."""
         device: torch.device = torch.device("cpu")
         live = make_state_dict(device)
-        live["rank"] = torch.nn.Parameter(torch.randn(3))
+        live["rank"] = torch.nn.Parameter(torch.zeros(3))
+        self._zero_live_state_dict(live)
         expected = make_state_dict(device)
-        expected["rank"] = torch.nn.Parameter(torch.randn(3))
+        expected["rank"] = torch.nn.Parameter(torch.tensor([1.0, 2.0, 3.0]))
 
         got = self._roundtrip(expected, live, chunked_live_recv=True)
 
@@ -250,10 +263,105 @@ class PGTransportLiveTest(TestCase):
         with mock.patch.dict(os.environ, {"TORCHFT_RECV_CHUNK_BYTES": "abc"}):
             with self.assertRaises(ValueError):
                 PGTransport._recv_chunk_bytes()
-        # Unset falls back to the 1GB default.
+        # Unset falls back to the 128MB default.
         with mock.patch.dict(os.environ, {"TORCHFT_RECV_CHUNK_BYTES": ""}):
             del os.environ["TORCHFT_RECV_CHUNK_BYTES"]
-            self.assertEqual(PGTransport._recv_chunk_bytes(), 1000 * 1024 * 1024)
+            self.assertEqual(PGTransport._recv_chunk_bytes(), 128 * 1024 * 1024)
+
+    @parameterized.expand([(True,), (False,)])
+    def test_non_live_gpu_resident_recv(self, gpu_resident_recv: bool) -> None:
+        expected: dict[str, object] = {
+            "rank": torch.tensor([1, 2, 3], device=torch.device("cpu")),
+            "dtensor": make_state_dict(torch.device("cpu"))["dtensor"],
+        }
+        got = self._roundtrip(expected, gpu_resident_recv=gpu_resident_recv)
+        assertStateDictEqual(self, got, expected)
+
+    def test_finish_non_live_respects_gpu_resident_flag(self) -> None:
+        base = torch.tensor([1, 2, 3])
+        resident = PGTransport[dict[str, object]](
+            self.pgs[0],
+            timeout=timedelta(seconds=10),
+            device=torch.device("cpu"),
+            gpu_resident_recv=True,
+        )
+        with mock.patch.object(
+            torch.Tensor, "cpu", side_effect=AssertionError("unexpected cpu offload")
+        ):
+            self.assertIs(resident._finish_non_live(base, False, None), base)
+
+        offloaded = PGTransport[dict[str, object]](
+            self.pgs[0],
+            timeout=timedelta(seconds=10),
+            device=torch.device("cpu"),
+        )
+        with mock.patch.object(torch.Tensor, "cpu", return_value=base) as cpu_mock:
+            self.assertIs(offloaded._finish_non_live(base, False, None), base)
+            cpu_mock.assert_called_once()
+
+    def test_inplace_storage_size_mismatch_guard(self) -> None:
+        expected: dict[str, object] = {
+            "rank": torch.tensor([1, 2, 3], dtype=torch.int64),
+        }
+        live: dict[str, object] = {
+            "rank": torch.zeros(6, dtype=torch.int64)[:3],
+        }
+        with self.assertRaisesRegex(ValueError, "storage size mismatch"):
+            self._roundtrip(
+                expected,
+                live,
+                send_timeout=timedelta(milliseconds=200),
+            )
+
+    def test_inplace_stride_mismatch_guard(self) -> None:
+        expected: dict[str, object] = {
+            "t": torch.arange(6, dtype=torch.int64).reshape(2, 3),
+        }
+        live: dict[str, object] = {
+            "t": torch.zeros(3, 2, dtype=torch.int64).t(),
+        }
+        self.assertEqual(
+            expected["t"].untyped_storage().nbytes(),
+            live["t"].untyped_storage().nbytes(),
+        )
+        self.assertNotEqual(expected["t"].stride(), live["t"].stride())
+        with self.assertRaisesRegex(ValueError, "stride mismatch"):
+            self._roundtrip(
+                expected,
+                live,
+                send_timeout=timedelta(milliseconds=200),
+            )
+
+    def test_inplace_storage_offset_mismatch_guard(self) -> None:
+        expected: dict[str, object] = {
+            "t": torch.arange(4, dtype=torch.int64)[:3],
+        }
+        live: dict[str, object] = {
+            "t": torch.arange(4, dtype=torch.int64)[1:],
+        }
+        self.assertEqual(
+            expected["t"].untyped_storage().nbytes(),
+            live["t"].untyped_storage().nbytes(),
+        )
+        self.assertNotEqual(expected["t"].storage_offset(), live["t"].storage_offset())
+        with self.assertRaisesRegex(ValueError, "storage offset mismatch"):
+            self._roundtrip(
+                expected,
+                live,
+                send_timeout=timedelta(milliseconds=200),
+            )
+
+    def test_cast_tensor_rejects_non_parameter_subclass(self) -> None:
+        class _SubclassTensor(torch.Tensor):
+            pass
+
+        subclass = torch.ones(2).as_subclass(_SubclassTensor)
+        with self.assertRaises(AssertionError):
+            _cast_tensor(subclass, torch.uint8)
+        self.assertEqual(
+            _cast_tensor(torch.nn.Parameter(torch.ones(2)), torch.uint8).dtype,
+            torch.uint8,
+        )
 
     def test_live_shape_mismatch_guard(self) -> None:
         device: torch.device = torch.device("cpu")

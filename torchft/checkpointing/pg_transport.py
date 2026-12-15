@@ -157,7 +157,10 @@ def _cast_tensor(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     caveat that the cast tensor may be larger than the original tensor due to
     the differences in striding.
     """
-    assert isinstance(tensor, torch.Tensor), f"can only cast tensors not {type(tensor)}"
+    assert type(tensor) in (
+        torch.Tensor,
+        torch.nn.Parameter,
+    ), f"can only cast tensors or parameters not {type(tensor)}"
     storage = tensor.untyped_storage()
     ret = torch.tensor(storage, dtype=dtype, device=tensor.device)
     assert ret.untyped_storage() is storage, "storage should be the same"
@@ -215,9 +218,9 @@ class PGTransport(CheckpointTransport[T]):
 
     @staticmethod
     def _recv_chunk_bytes() -> int:
-        """Chunk size for the batched receiver (bounded by 1MB..16GB)."""
+        """Chunk size for the batched receiver (default 128MB, 1MB..16GB)."""
         chunk_bytes = int(
-            os.environ.get("TORCHFT_RECV_CHUNK_BYTES", str(1000 * 1024 * 1024))
+            os.environ.get("TORCHFT_RECV_CHUNK_BYTES", str(128 * 1024 * 1024))
         )
         if not (1024 * 1024) <= chunk_bytes <= (16 * 1024 * 1024 * 1024):
             raise ValueError(
@@ -300,12 +303,23 @@ class PGTransport(CheckpointTransport[T]):
             if (
                 isinstance(local, torch.Tensor)
                 and local.device.type == self._device.type
-                and local.untyped_storage().nbytes() != m.nbytes
             ):
-                raise ValueError(
-                    f"inplace tensor storage size mismatch at {meta.paths[pos]}: "
-                    f"received {m.nbytes}, live {local.untyped_storage().nbytes()}"
-                )
+                if local.untyped_storage().nbytes() != m.nbytes:
+                    raise ValueError(
+                        f"inplace tensor storage size mismatch at {meta.paths[pos]}: "
+                        f"received {m.nbytes}, live {local.untyped_storage().nbytes()}"
+                    )
+                if tuple(local.stride()) != m.stride:
+                    raise ValueError(
+                        f"inplace tensor stride mismatch at {meta.paths[pos]}: "
+                        f"received {m.stride}, live {tuple(local.stride())}"
+                    )
+                if local.storage_offset() != m.storage_offset:
+                    raise ValueError(
+                        f"inplace tensor storage offset mismatch at "
+                        f"{meta.paths[pos]}: received {m.storage_offset}, "
+                        f"live {local.storage_offset()}"
+                    )
 
     def _finish_non_live(
         self, base: torch.Tensor, is_dt: bool, spec: Optional[_DTensorSpec]
@@ -345,9 +359,9 @@ class PGTransport(CheckpointTransport[T]):
                 and local.device.type == self._device.type
             ):
                 t = _cast_tensor(local, torch.uint8)
-                assert t.nbytes == m.nbytes, (
-                    "inplace tensor storage must be the same size"
-                )
+                assert (
+                    t.nbytes == m.nbytes
+                ), "inplace tensor storage must be the same size"
                 inplace_works.append(
                     (self._pg.recv([t], src_rank, tag=3 + seq), pos, target)
                 )
@@ -380,6 +394,19 @@ class PGTransport(CheckpointTransport[T]):
 
         return tree_unflatten(results, meta.treespec)
 
+    @staticmethod
+    def _wait_all(works: list[Work], timeout: timedelta) -> None:
+        """Wait for all works, raising the first error after every wait is attempted."""
+        first_error: Optional[Exception] = None
+        for w in works:
+            try:
+                w.wait(timeout)
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+        if first_error is not None:
+            raise first_error
+
     def _drain_chunk(
         self,
         works: list[Work],
@@ -390,8 +417,7 @@ class PGTransport(CheckpointTransport[T]):
         live_leaves: dict[KeyPath, object],
         timeout: timedelta,
     ) -> None:
-        for w in works:
-            w.wait(timeout)
+        self._wait_all(works, timeout)
         for (pos, m, is_dt, spec), t in zip(chunk, bufs, strict=True):
             base = torch.as_strided(
                 t.view(m.dtype),
@@ -455,15 +481,28 @@ class PGTransport(CheckpointTransport[T]):
                 works.append(self._pg.recv([t], src_rank, tag=3 + seq))
                 seq += 1
             if prev_works:
-                self._drain_chunk(
-                    prev_works,
-                    prev_chunk,
-                    prev_bufs,
-                    results,
-                    meta.paths,
-                    live_leaves,
-                    timeout,
-                )
+                try:
+                    self._drain_chunk(
+                        prev_works,
+                        prev_chunk,
+                        prev_bufs,
+                        results,
+                        meta.paths,
+                        live_leaves,
+                        timeout,
+                    )
+                except Exception:
+                    # The lookahead chunk's irecvs were already posted. Wait
+                    # for them while their buffers are still alive before
+                    # unwinding so no receives remain in flight on the PG.
+                    try:
+                        self._wait_all(works, timeout)
+                    except Exception:
+                        logger.warning(
+                            "failed to drain lookahead chunk during cleanup",
+                            exc_info=True,
+                        )
+                    raise
             prev_works, prev_bufs, prev_chunk = works, bufs, chunk
         if prev_works:
             self._drain_chunk(
