@@ -395,12 +395,36 @@ class PGTransport(CheckpointTransport[T]):
         return tree_unflatten(results, meta.treespec)
 
     @staticmethod
-    def _wait_all(works: list[Work], timeout: timedelta) -> None:
-        """Wait for all works, raising the first error after every wait is attempted."""
+    def _wait_deadline(timeout: timedelta) -> Optional[float]:
+        seconds = timeout.total_seconds()
+        if seconds <= 0:
+            # Preserve the existing Work.wait(timedelta(0)) fallback semantics.
+            return None
+        return time.monotonic() + seconds
+
+    @staticmethod
+    def _wait_all(works: list[Work], deadline: Optional[float]) -> None:
+        """Wait for all works within one shared monotonic deadline.
+
+        Each work gets only the time remaining until ``deadline`` so a dead peer
+        cannot multiply the timeout by the number of works. The first error is
+        raised after all waits have been attempted within the deadline.
+        """
         first_error: Optional[Exception] = None
         for w in works:
+            if deadline is None:
+                wait_timeout = timedelta(0)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if first_error is None:
+                        first_error = RuntimeError(
+                            "timed out waiting for checkpoint receive works"
+                        )
+                    break
+                wait_timeout = timedelta(seconds=remaining)
             try:
-                w.wait(timeout)
+                w.wait(wait_timeout)
             except Exception as e:
                 if first_error is None:
                     first_error = e
@@ -415,9 +439,9 @@ class PGTransport(CheckpointTransport[T]):
         results: list[object],
         paths: list[KeyPath],
         live_leaves: dict[KeyPath, object],
-        timeout: timedelta,
+        deadline: Optional[float],
     ) -> None:
-        self._wait_all(works, timeout)
+        self._wait_all(works, deadline)
         for (pos, m, is_dt, spec), t in zip(chunk, bufs, strict=True):
             base = torch.as_strided(
                 t.view(m.dtype),
@@ -481,6 +505,7 @@ class PGTransport(CheckpointTransport[T]):
                 works.append(self._pg.recv([t], src_rank, tag=3 + seq))
                 seq += 1
             if prev_works:
+                deadline = self._wait_deadline(timeout)
                 try:
                     self._drain_chunk(
                         prev_works,
@@ -489,14 +514,15 @@ class PGTransport(CheckpointTransport[T]):
                         results,
                         meta.paths,
                         live_leaves,
-                        timeout,
+                        deadline,
                     )
                 except Exception:
                     # The lookahead chunk's irecvs were already posted. Wait
-                    # for them while their buffers are still alive before
-                    # unwinding so no receives remain in flight on the PG.
+                    # for them while their buffers are still alive, sharing the
+                    # failed drain's deadline so cleanup cannot extend a dead
+                    # peer's timeout.
                     try:
-                        self._wait_all(works, timeout)
+                        self._wait_all(works, deadline)
                     except Exception:
                         logger.warning(
                             "failed to drain lookahead chunk during cleanup",
@@ -505,6 +531,7 @@ class PGTransport(CheckpointTransport[T]):
                     raise
             prev_works, prev_bufs, prev_chunk = works, bufs, chunk
         if prev_works:
+            deadline = self._wait_deadline(timeout)
             self._drain_chunk(
                 prev_works,
                 prev_chunk,
@@ -512,7 +539,7 @@ class PGTransport(CheckpointTransport[T]):
                 results,
                 meta.paths,
                 live_leaves,
-                timeout,
+                deadline,
             )
 
         return tree_unflatten(results, meta.treespec)

@@ -363,6 +363,23 @@ class PGTransportLiveTest(TestCase):
             torch.uint8,
         )
 
+    def test_wait_all_uses_shared_deadline(self) -> None:
+        works = [mock.Mock() for _ in range(3)]
+        works[0].wait.side_effect = RuntimeError("timed out")
+
+        # The first work consumes the deadline; the remaining works must not
+        # each receive another full timeout.
+        with mock.patch(
+            "torchft.checkpointing.pg_transport.time.monotonic",
+            side_effect=[9.0, 10.5],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                PGTransport._wait_all(works, deadline=10.0)
+
+        works[0].wait.assert_called_once()
+        works[1].wait.assert_not_called()
+        works[2].wait.assert_not_called()
+
     def test_live_shape_mismatch_guard(self) -> None:
         device: torch.device = torch.device("cpu")
         expected: dict[str, object] = {
