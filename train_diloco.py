@@ -21,7 +21,6 @@ from torch.distributed.elastic.multiprocessing.errors import record
 from torch.distributed.pipelining import pipeline, SplitPoint
 from torch.utils.tensorboard import SummaryWriter
 from torchft import (
-    DistributedSampler,
     Manager,
     ProcessGroupBabyNCCL,
     ProcessGroupGloo,
