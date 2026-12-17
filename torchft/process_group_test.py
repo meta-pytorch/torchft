@@ -879,6 +879,65 @@ class ProcessGroupTest(TestCase):
         with self.assertRaisesRegex(OSError, "handle is closed"):
             a.allreduce([t], AllreduceOptions()).wait()
 
+    def test_baby_gloo_pending_futures(self) -> None:
+        """Futures of collectives that are still pending while the worker reads
+        later commands resolve under their own op ids."""
+        store = TCPStore(
+            host_name="localhost", port=0, is_master=True, wait_for_workers=False
+        )
+        store_addr = f"localhost:{store.port}/prefix"
+
+        pgs = [ProcessGroupBabyGloo(timeout=timedelta(seconds=10)) for _ in range(2)]
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                list(
+                    executor.map(
+                        lambda rank: reconfigure_with_store(
+                            pgs[rank], store_addr, rank, 2
+                        ),
+                        range(2),
+                    )
+                )
+
+            num_ops = 4
+            rank0_tensors = [torch.full((4,), float(i + 1)) for i in range(num_ops)]
+            rank1_tensors = [torch.full((4,), float(i + 10)) for i in range(num_ops)]
+            futs = [
+                pgs[0].allreduce([t], AllreduceOptions()).get_future()
+                for t in rank0_tensors
+            ]
+            done_events = []
+            for fut in futs:
+                ev = threading.Event()
+                fut.add_done_callback(lambda _, e=ev: e.set())
+                done_events.append(ev)
+
+            # The worker handles commands in order, so once this returns it has
+            # registered every future callback while rank 1 hasn't joined yet.
+            pgs[0].num_active_work()
+            rank1_works = [
+                pgs[1].allreduce([t], AllreduceOptions()) for t in rank1_tensors
+            ]
+
+            for i, ev in enumerate(done_events):
+                self.assertTrue(ev.wait(timeout=10), f"future {i} timed out")
+            for fut in futs:
+                fut.wait()
+            for work in rank1_works:
+                work.wait()
+
+            for i in range(num_ops):
+                expected = torch.full((4,), float(2 * i + 11))
+                torch.testing.assert_close(rank0_tensors[i], expected)
+                torch.testing.assert_close(rank1_tensors[i], expected)
+
+            future_thread = pgs[0]._future_thread
+            assert future_thread is not None
+            self.assertTrue(future_thread.is_alive())
+        finally:
+            for pg in pgs:
+                pg.shutdown()
+
     @skipUnless(torch.cuda.is_available(), "needs CUDA")
     def test_baby_nccl_apis(self) -> None:
         # set to 1 if more than >=2 gpus
