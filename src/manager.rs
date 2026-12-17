@@ -576,7 +576,7 @@ fn compute_quorum_results(
 
     // The primary TCPStore to use for this rank.
     // There is one TCPStore per replica.
-    let primary = if max_participants.is_empty() {
+    let store_primary = if max_participants.is_empty() {
         &participants[group_rank as usize % participants.len()]
     } else {
         max_participants[group_rank as usize % max_participants.len()]
@@ -585,15 +585,21 @@ fn compute_quorum_results(
     // Compute recovery assignments
 
     let force_recover = init_sync && max_step == 0;
+    // Use a single quorum-wide recovery source across all group ranks during
+    // step-0 init_sync so every rank of a recovering replica loads from the
+    // same source replica group.
+    let recovery_primary = max_participants.first().copied();
 
     // Nodes are recovering if
-    // 1. not at the max step (init_sync)
-    // 2. max_step == 0 and not the primary replica
+    // 1. not at the max step
+    // 2. init_sync at max_step == 0 and not the recovery primary replica
     let all_recover_dst_replica_ranks: Vec<usize> = participants
         .iter()
         .enumerate()
         .filter_map(|(i, p)| {
-            if p.step != max_step || force_recover && primary.replica_id != p.replica_id {
+            let is_non_primary_init_sync =
+                force_recover && recovery_primary.is_some_and(|rp| rp.replica_id != p.replica_id);
+            if p.step != max_step || is_non_primary_init_sync {
                 Some(i)
             } else {
                 None
@@ -658,7 +664,7 @@ fn compute_quorum_results(
         recover_dst_replica_ranks: recovery_assignments
             .get(&replica_rank)
             .map_or_else(Vec::new, |v| v.clone()),
-        store_address: primary.store_address.clone(),
+        store_address: store_primary.store_address.clone(),
         max_step,
         max_replica_rank,
         max_world_size: max_participants.len() as i64,
@@ -1131,27 +1137,56 @@ mod tests {
             created: None,
         };
 
-        // rank 0
+        // All group ranks recover from the same quorum-wide primary replica
+        // (replica_0), while TCPStore selection still spreads across replicas.
+        for group_rank in 0..2 {
+            let expected_store = format!("store_addr_{group_rank}");
 
-        let results = compute_quorum_results("replica_0", 0, &quorum, true)?;
-        assert!(!results.heal);
-        assert_eq!(results.replica_rank, 0);
-        assert_eq!(results.recover_src_replica_rank, None);
-        assert_eq!(results.recover_dst_replica_ranks, vec![1]);
+            let results = compute_quorum_results("replica_0", group_rank, &quorum, true)?;
+            assert!(!results.heal);
+            assert_eq!(results.replica_rank, 0);
+            assert_eq!(results.recover_src_replica_rank, None);
+            assert_eq!(results.recover_dst_replica_ranks, vec![1]);
+            assert_eq!(results.store_address, expected_store);
 
-        let results = compute_quorum_results("replica_1", 0, &quorum, true)?;
-        assert!(results.heal);
-        assert_eq!(results.replica_rank, 1);
-        assert_eq!(results.recover_src_replica_rank, Some(0));
-        assert_eq!(results.recover_dst_replica_ranks, Vec::<i64>::new());
+            let results = compute_quorum_results("replica_1", group_rank, &quorum, true)?;
+            assert!(results.heal);
+            assert_eq!(results.replica_rank, 1);
+            assert_eq!(results.recover_src_replica_rank, Some(0));
+            assert_eq!(results.recover_dst_replica_ranks, Vec::<i64>::new());
+            assert_eq!(results.store_address, expected_store);
+        }
 
-        // rank 1 assignments should be offset from rank 0 above and the primary
+        // Same invariant with 3 replicas across 3 group ranks.
+        let mut quorum3 = quorum;
+        quorum3.participants.push(QuorumMember {
+            replica_id: "replica_2".to_string(),
+            address: "addr_2".to_string(),
+            store_address: "store_addr_2".to_string(),
+            step: 0,
+            world_size: 1,
+            shrink_only: false,
+            data: String::new(),
+            commit_failures: 0,
+            reconfigure_handles: vec![],
+        });
+        for group_rank in 0..3 {
+            let expected_store = format!("store_addr_{group_rank}");
 
-        let results = compute_quorum_results("replica_1", 1, &quorum, true)?;
-        assert!(!results.heal);
-        assert_eq!(results.replica_rank, 1);
-        assert_eq!(results.recover_src_replica_rank, None);
-        assert_eq!(results.recover_dst_replica_ranks, vec![0]);
+            let r0 = compute_quorum_results("replica_0", group_rank, &quorum3, true)?;
+            assert!(!r0.heal);
+            assert_eq!(r0.recover_src_replica_rank, None);
+            assert_eq!(r0.recover_dst_replica_ranks, vec![1, 2]);
+            assert_eq!(r0.store_address, expected_store);
+
+            for replica_id in ["replica_1", "replica_2"] {
+                let r = compute_quorum_results(replica_id, group_rank, &quorum3, true)?;
+                assert!(r.heal);
+                assert_eq!(r.recover_src_replica_rank, Some(0));
+                assert_eq!(r.recover_dst_replica_ranks, Vec::<i64>::new());
+                assert_eq!(r.store_address, expected_store);
+            }
+        }
 
         Ok(())
     }
@@ -1291,8 +1326,8 @@ mod tests {
             assert_eq!(results.max_world_size, 1);
         }
 
-        // The same on the first step, where each group rank recovers from its
-        // primary replica: replica_0 is never the primary.
+        // The same on the first step, where every group rank recovers from the
+        // quorum-wide primary replica: replica_0 is never the primary.
         let quorum = Quorum {
             quorum_id: 1,
             participants: vec![member("replica_0", NO_STEP), member("replica_1", 0)],

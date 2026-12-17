@@ -453,6 +453,141 @@ class TestManager(TestCase):
         self.assertEqual(manager.batches_committed(), 1)
 
     @patch("torchft.manager.ManagerClient", autospec=True)
+    def test_quorum_init_sync_async_quorum(self, client_mock: MagicMock) -> None:
+        manager = self._create_manager(
+            use_async_quorum=True, init_sync=True, min_replica_size=2
+        )
+        client_mock().should_commit = mock_should_commit
+
+        quorum = QuorumResult()
+        quorum.quorum_id = 123
+        quorum.replica_rank = 1
+        quorum.replica_world_size = 2
+        quorum.recover_src_manager_address = "manager address"
+        quorum.recover_src_replica_rank = 0
+        quorum.store_address = f"localhost:{self.store.port}"
+        quorum.max_step = 0
+        quorum.max_replica_rank = 1
+        quorum.max_world_size = 2
+        quorum.heal = True
+
+        client_mock()._quorum.return_value = quorum
+
+        manager._checkpoint_transport.send_checkpoint(
+            dst_ranks=[],
+            step=quorum.max_step,
+            state_dict=manager._manager_state_dict(),
+            timeout=timedelta(seconds=10),
+        )
+        client_mock()._checkpoint_metadata.return_value = (
+            manager._checkpoint_transport.metadata()
+        )
+
+        # Step-0 init_sync must apply eagerly before forward so this replica
+        # participates in step 0 without zeroing its gradients.
+        manager.start_quorum()
+        self.assertFalse(manager._healing)
+        self.assertTrue(manager.is_participating())
+        self.assertEqual(manager.num_participants(), 2)
+        self.assertEqual(self.load_state_dict.call_count, 1)
+
+        grad = torch.tensor([2.0])
+        manager.allreduce(grad, reduce_op=ReduceOp.AVG).wait()
+        torch.testing.assert_close(grad, torch.tensor([2.0]))
+
+        self.assertTrue(manager.should_commit())
+        self.assertEqual(manager.current_step(), 1)
+        self.assertEqual(self.load_state_dict.call_count, 1)
+
+    @patch("torchft.manager.ManagerClient", autospec=True)
+    def test_quorum_init_sync_async_quorum_recv_error(
+        self, client_mock: MagicMock
+    ) -> None:
+        manager = self._create_manager(
+            use_async_quorum=True, init_sync=True, min_replica_size=2
+        )
+        client_mock().should_commit = mock_should_commit
+
+        transport = MagicMock(spec=CheckpointTransport)
+        transport.recv_checkpoint.side_effect = RuntimeError("recv failure")
+        manager._checkpoint_transport = transport
+
+        quorum = QuorumResult()
+        quorum.quorum_id = 123
+        quorum.replica_rank = 1
+        quorum.replica_world_size = 2
+        quorum.recover_src_manager_address = "manager address"
+        quorum.recover_src_replica_rank = 0
+        quorum.store_address = f"localhost:{self.store.port}"
+        quorum.max_step = 0
+        quorum.max_replica_rank = 1
+        quorum.max_world_size = 2
+        quorum.heal = True
+
+        client_mock()._quorum.return_value = quorum
+
+        manager.start_quorum()
+        self.assertTrue(manager._healing)
+        self.assertFalse(manager.is_participating())
+        self.assertIsNotNone(manager.errored())
+        self.load_state_dict.assert_not_called()
+
+        grad = torch.tensor([2.0])
+        manager.allreduce(grad).wait()
+        # pyrefly: ignore [missing-attribute]
+        self.assertEqual(manager._pg.allreduce.call_count, 0)
+        self.assertFalse(manager.should_commit())
+
+    @patch("torchft.manager.ManagerClient", autospec=True)
+    def test_quorum_init_sync_async_quorum_spare(self, client_mock: MagicMock) -> None:
+        manager = self._create_manager(
+            use_async_quorum=True,
+            init_sync=True,
+            min_replica_size=2,
+            world_size_mode=WorldSizeMode.FIXED_WITH_SPARES,
+        )
+        client_mock().should_commit = mock_should_commit
+
+        quorum = QuorumResult()
+        quorum.quorum_id = 123
+        quorum.replica_rank = 2
+        quorum.replica_world_size = 3
+        quorum.recover_src_manager_address = "manager address"
+        quorum.recover_src_replica_rank = 0
+        quorum.store_address = f"localhost:{self.store.port}"
+        quorum.max_step = 0
+        quorum.max_replica_rank = 2
+        quorum.max_world_size = 3
+        quorum.heal = True
+
+        client_mock()._quorum.return_value = quorum
+
+        manager._checkpoint_transport.send_checkpoint(
+            dst_ranks=[],
+            step=quorum.max_step,
+            state_dict=manager._manager_state_dict(),
+            timeout=timedelta(seconds=10),
+        )
+        client_mock()._checkpoint_metadata.return_value = (
+            manager._checkpoint_transport.metadata()
+        )
+
+        # Spare replicas (max_replica_rank >= min_replica_size) do not
+        # participate and keep deferred async healing.
+        manager.start_quorum()
+        self.assertTrue(manager._healing)
+        self.assertFalse(manager.is_participating())
+        self.assertEqual(manager.num_participants(), 2)
+        self.load_state_dict.assert_not_called()
+
+        grad = torch.tensor([2.0])
+        manager.allreduce(grad).wait()
+        torch.testing.assert_close(grad, torch.zeros_like(grad))
+
+        self.assertTrue(manager.should_commit())
+        self.assertEqual(self.load_state_dict.call_count, 1)
+
+    @patch("torchft.manager.ManagerClient", autospec=True)
     def test_allreduce_error(self, client_mock: MagicMock) -> None:
         manager = self._create_manager()
         client_mock().should_commit = mock_should_commit
