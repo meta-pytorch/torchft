@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import os
 import pickle
 import time
 from contextlib import contextmanager
@@ -156,9 +157,10 @@ def _cast_tensor(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     caveat that the cast tensor may be larger than the original tensor due to
     the differences in striding.
     """
-    assert type(tensor) is torch.Tensor, (
-        f"can only cast standard tensors not {type(tensor)}"
-    )
+    assert type(tensor) in (
+        torch.Tensor,
+        torch.nn.Parameter,
+    ), f"can only cast tensors or parameters not {type(tensor)}"
     storage = tensor.untyped_storage()
     # set_ rather than torch.tensor(storage): not every device backend can
     # build a tensor from a storage object.
@@ -187,6 +189,13 @@ class PGTransport(CheckpointTransport[T]):
         state_dict: if specified this function will be called to do an inplace
             receive into the returned state_dict. This is much faster than
             having to allocate new tensors and transferring them to the CPU.
+        chunked_live_recv: opt in to the chunked receiver for a live
+            ``state_dict`` target. Fresh device buffers are used and each chunk
+            is D2D-copied into the live tensors as it arrives. This is for
+            backends that reject receiving into allocator-unsafe live storage.
+        gpu_resident_recv: opt in to keeping non-live received tensors on the
+            device. The default is to offload them to CPU so the peak GPU
+            footprint stays bounded by roughly two chunks.
     """
 
     def __init__(
@@ -195,18 +204,35 @@ class PGTransport(CheckpointTransport[T]):
         timeout: timedelta,
         device: torch.device,
         state_dict: Optional[Callable[[], object]] = None,
+        *,
+        chunked_live_recv: bool = False,
+        gpu_resident_recv: bool = False,
     ) -> None:
         self._work: list[Work] = []
         self._pg = pg
         self._timeout = timeout
         self._device = device
         self._state_dict = state_dict
+        self._chunked_live_recv = chunked_live_recv
+        self._gpu_resident_recv = gpu_resident_recv
 
     def metadata(self) -> str:
         return "<n/a>"
 
     def disallow_checkpoint(self) -> None:
         pass
+
+    @staticmethod
+    def _recv_chunk_bytes() -> int:
+        """Chunk size for the batched receiver (default 128MB, 1MB..16GB)."""
+        chunk_bytes = int(
+            os.environ.get("TORCHFT_RECV_CHUNK_BYTES", str(128 * 1024 * 1024))
+        )
+        if not (1024 * 1024) <= chunk_bytes <= (16 * 1024 * 1024 * 1024):
+            raise ValueError(
+                f"TORCHFT_RECV_CHUNK_BYTES must be in [1MB, 16GB], got {chunk_bytes}"
+            )
+        return chunk_bytes
 
     def send_checkpoint(
         self,
@@ -248,6 +274,282 @@ class PGTransport(CheckpointTransport[T]):
             for w in work:
                 w.wait(wait_timeout)
 
+    @staticmethod
+    def _validate_live_leaves(
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+    ) -> None:
+        """Validate all live targets before posting any irecv or mutating state."""
+        for pos, m, _, _ in tensor_metas:
+            target = live_leaves.get(meta.paths[pos])
+            if not isinstance(target, torch.Tensor):
+                continue
+            local = target.to_local() if isinstance(target, DTensor) else target
+            if local.dtype != m.dtype:
+                raise ValueError(
+                    f"live checkpoint tensor dtype mismatch at {meta.paths[pos]}: "
+                    f"received {m.dtype}, live {local.dtype}"
+                )
+            if local.shape != m.shape:
+                raise ValueError(
+                    f"live checkpoint tensor shape mismatch at {meta.paths[pos]}: "
+                    f"received {tuple(m.shape)}, live {tuple(local.shape)}"
+                )
+
+    def _validate_inplace_storage(
+        self,
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+    ) -> None:
+        for pos, m, _, _ in tensor_metas:
+            target = live_leaves.get(meta.paths[pos])
+            local = target.to_local() if isinstance(target, DTensor) else target
+            if (
+                isinstance(local, torch.Tensor)
+                and local.device.type == self._device.type
+            ):
+                if local.untyped_storage().nbytes() != m.nbytes:
+                    raise ValueError(
+                        f"inplace tensor storage size mismatch at {meta.paths[pos]}: "
+                        f"received {m.nbytes}, live {local.untyped_storage().nbytes()}"
+                    )
+                if tuple(local.stride()) != m.stride:
+                    raise ValueError(
+                        f"inplace tensor stride mismatch at {meta.paths[pos]}: "
+                        f"received {m.stride}, live {tuple(local.stride())}"
+                    )
+                if local.storage_offset() != m.storage_offset:
+                    raise ValueError(
+                        f"inplace tensor storage offset mismatch at "
+                        f"{meta.paths[pos]}: received {m.storage_offset}, "
+                        f"live {local.storage_offset()}"
+                    )
+
+    def _finish_non_live(
+        self, base: torch.Tensor, is_dt: bool, spec: Optional[_DTensorSpec]
+    ) -> object:
+        if self._gpu_resident_recv:
+            return DTensor(base, spec, requires_grad=False) if is_dt else base
+        cpu_base = base.cpu()
+        return DTensor(cpu_base, spec, requires_grad=False) if is_dt else cpu_base
+
+    def _recv_inplace(
+        self,
+        src_rank: int,
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+        timeout: timedelta,
+    ) -> T:
+        # Validate storage sizes before posting any irecv so a mismatch cannot
+        # leave dangling receives or partially written live tensors.
+        self._validate_inplace_storage(meta, tensor_metas, live_leaves)
+
+        results: list[object] = [None] * len(meta.paths)
+        for pos, v in enumerate(meta.non_tensor_leaves):
+            if not isinstance(v, (_TensorMeta, _DTensorMeta)):
+                results[pos] = v
+
+        inplace_works: list[tuple[Work, int, object]] = []
+        fresh_works: list[
+            tuple[Work, int, torch.Tensor, _TensorMeta, bool, Optional[_DTensorSpec]]
+        ] = []
+        seq = 0
+        for pos, m, is_dt, spec in tensor_metas:
+            target = live_leaves.get(meta.paths[pos])
+            local = target.to_local() if isinstance(target, DTensor) else target
+            if (
+                isinstance(local, torch.Tensor)
+                and local.device.type == self._device.type
+            ):
+                t = _cast_tensor(local, torch.uint8)
+                assert (
+                    t.nbytes == m.nbytes
+                ), "inplace tensor storage must be the same size"
+                inplace_works.append(
+                    (self._pg.recv([t], src_rank, tag=3 + seq), pos, target)
+                )
+            else:
+                t = torch.empty(m.nbytes, dtype=torch.uint8, device=self._device)
+                fresh_works.append(
+                    (
+                        self._pg.recv([t], src_rank, tag=3 + seq),
+                        pos,
+                        t,
+                        m,
+                        is_dt,
+                        spec,
+                    )
+                )
+            seq += 1
+
+        for w, pos, target in inplace_works:
+            w.wait(timeout)
+            results[pos] = target
+        for w, pos, t, m, is_dt, spec in fresh_works:
+            w.wait(timeout)
+            base = torch.as_strided(
+                t.view(m.dtype),
+                size=m.shape,
+                stride=m.stride,
+                storage_offset=m.storage_offset,
+            )
+            results[pos] = self._finish_non_live(base, is_dt, spec)
+
+        return tree_unflatten(results, meta.treespec)
+
+    @staticmethod
+    def _wait_deadline(timeout: timedelta) -> Optional[float]:
+        seconds = timeout.total_seconds()
+        if seconds <= 0:
+            # Preserve the existing Work.wait(timedelta(0)) fallback semantics.
+            return None
+        return time.monotonic() + seconds
+
+    @staticmethod
+    def _wait_all(works: list[Work], deadline: Optional[float]) -> None:
+        """Wait for all works within one shared monotonic deadline.
+
+        Each work gets only the time remaining until ``deadline`` so a dead peer
+        cannot multiply the timeout by the number of works. The first error is
+        raised after all waits have been attempted within the deadline.
+        """
+        first_error: Optional[Exception] = None
+        for w in works:
+            if deadline is None:
+                wait_timeout = timedelta(0)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if first_error is None:
+                        first_error = RuntimeError(
+                            "timed out waiting for checkpoint receive works"
+                        )
+                    break
+                wait_timeout = timedelta(seconds=remaining)
+            try:
+                w.wait(wait_timeout)
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+        if first_error is not None:
+            raise first_error
+
+    def _drain_chunk(
+        self,
+        works: list[Work],
+        chunk: list[tuple],
+        bufs: list[torch.Tensor],
+        results: list[object],
+        paths: list[KeyPath],
+        live_leaves: dict[KeyPath, object],
+        deadline: Optional[float],
+    ) -> None:
+        self._wait_all(works, deadline)
+        for (pos, m, is_dt, spec), t in zip(chunk, bufs, strict=True):
+            base = torch.as_strided(
+                t.view(m.dtype),
+                size=m.shape,
+                stride=m.stride,
+                storage_offset=m.storage_offset,
+            )
+            target = live_leaves.get(paths[pos])
+            if isinstance(target, torch.Tensor):
+                local = target.to_local() if isinstance(target, DTensor) else target
+                with torch.no_grad():
+                    local.copy_(base)
+                # Return the live leaf itself (a DTensor stays a DTensor) so the
+                # recovered tree keeps the exact structure the sender exported.
+                results[pos] = target
+                # The D2D copy above is async; keep this chunk's storage from
+                # being reused until the copy has drained on the current stream.
+                if t.device.type != "cpu":
+                    t.record_stream(torch.accelerator.current_stream())
+            else:
+                results[pos] = self._finish_non_live(base, is_dt, spec)
+
+    def _recv_chunked(
+        self,
+        src_rank: int,
+        meta: _StateDictMeta,
+        tensor_metas: list[tuple],
+        live_leaves: dict[KeyPath, object],
+        timeout: timedelta,
+    ) -> T:
+        results: list[object] = [None] * len(meta.paths)
+        for pos, v in enumerate(meta.non_tensor_leaves):
+            if not isinstance(v, (_TensorMeta, _DTensorMeta)):
+                results[pos] = v
+
+        chunk_bytes = PGTransport._recv_chunk_bytes()
+        chunks: list[list[tuple]] = []
+        cur: list[tuple] = []
+        cur_bytes = 0
+        for item in tensor_metas:
+            b = item[1].nbytes
+            if cur and cur_bytes + b > chunk_bytes:
+                chunks.append(cur)
+                cur = []
+                cur_bytes = 0
+            cur.append(item)
+            cur_bytes += b
+        if cur:
+            chunks.append(cur)
+
+        prev_works: list[Work] = []
+        prev_bufs: list[torch.Tensor] = []
+        prev_chunk: list[tuple] = []
+        seq = 0
+        for chunk in chunks:
+            bufs: list[torch.Tensor] = []
+            works: list[Work] = []
+            for pos, m, is_dt, spec in chunk:
+                t = torch.empty(m.nbytes, dtype=torch.uint8, device=self._device)
+                bufs.append(t)
+                works.append(self._pg.recv([t], src_rank, tag=3 + seq))
+                seq += 1
+            if prev_works:
+                deadline = self._wait_deadline(timeout)
+                try:
+                    self._drain_chunk(
+                        prev_works,
+                        prev_chunk,
+                        prev_bufs,
+                        results,
+                        meta.paths,
+                        live_leaves,
+                        deadline,
+                    )
+                except Exception:
+                    # The lookahead chunk's irecvs were already posted. Wait
+                    # for them while their buffers are still alive, sharing the
+                    # failed drain's deadline so cleanup cannot extend a dead
+                    # peer's timeout.
+                    try:
+                        self._wait_all(works, deadline)
+                    except Exception:
+                        logger.warning(
+                            "failed to drain lookahead chunk during cleanup",
+                            exc_info=True,
+                        )
+                    raise
+            prev_works, prev_bufs, prev_chunk = works, bufs, chunk
+        if prev_works:
+            deadline = self._wait_deadline(timeout)
+            self._drain_chunk(
+                prev_works,
+                prev_chunk,
+                prev_bufs,
+                results,
+                meta.paths,
+                live_leaves,
+                deadline,
+            )
+
+        return tree_unflatten(results, meta.treespec)
+
     def recv_checkpoint(
         self,
         src_rank: int,
@@ -258,10 +560,18 @@ class PGTransport(CheckpointTransport[T]):
         """Receive a checkpoint, using the constructor timeout if timeout is None."""
         wait_timeout: timedelta = self._timeout if timeout is None else timeout
 
-        state_dict = self._state_dict() if self._state_dict else {}
-        state_dict_leaves, _ = tree_flatten_with_path(state_dict)
-
-        dst_tensors: dict[KeyPath, object] = dict(state_dict_leaves)
+        # The constructor's state_dict= contract is a true in-place receive by
+        # default. chunked_live_recv=True opts into fresh device buffers plus a
+        # per-chunk D2D copy, for backends that reject receiving into live
+        # storage. Without a live target the chunked receiver offloads each
+        # chunk to CPU (unless gpu_resident_recv is enabled) so the peak GPU
+        # footprint is roughly two chunks rather than the whole state dict.
+        live_target = self._state_dict() if self._state_dict else None
+        live_leaves: dict[KeyPath, object] = (
+            dict(tree_flatten_with_path(live_target)[0])
+            if live_target is not None
+            else {}
+        )
 
         len_t = torch.zeros(1, dtype=torch.int64, device=self._device)
         self._pg.recv([len_t], src_rank, tag=1).wait(wait_timeout)
@@ -275,55 +585,20 @@ class PGTransport(CheckpointTransport[T]):
         meta: _StateDictMeta = pickle.loads(buf.cpu().numpy().tobytes())
         assert meta.step == step
 
-        i: int = 0
-        works: list[Work] = []
+        tensor_metas: list[tuple] = []  # (pos, m, is_dt, spec) in tag order
+        for pos, v in enumerate(meta.non_tensor_leaves):
+            if isinstance(v, _DTensorMeta):
+                tensor_metas.append((pos, v.local, True, v.spec))
+            elif isinstance(v, _TensorMeta):
+                tensor_metas.append((pos, v, False, None))
 
-        def recv(path: KeyPath, v: _TensorMeta) -> torch.Tensor:
-            nonlocal i
+        # Validate every live target before posting any irecv or mutating state.
+        self._validate_live_leaves(meta, tensor_metas, live_leaves)
 
-            inplace = dst_tensors.get(path)
-            if (
-                isinstance(inplace, torch.Tensor)
-                and inplace.device.type == self._device.type
-            ):
-                if isinstance(inplace, DTensor):
-                    inplace = inplace._local_tensor
-                t = _cast_tensor(inplace, torch.uint8)
-                assert t.nbytes == v.nbytes, (
-                    "inplace tensor storage must be the same size"
-                )
-            else:
-                t = torch.empty(v.nbytes, dtype=torch.uint8, device=self._device)
-
-            work = self._pg.recv([t], src_rank, tag=3 + i)
-            i += 1
-
-            if inplace is None:
-                # if not inplace we need to copy it to CPU to avoid OOMing
-                work.wait(wait_timeout)
-                t = t.cpu()
-            else:
-                works.append(work)
-
-            return torch.as_strided(
-                t.view(v.dtype),
-                size=v.shape,
-                stride=v.stride,
-                storage_offset=v.storage_offset,
+        if live_target is not None and not self._chunked_live_recv:
+            return self._recv_inplace(
+                src_rank, meta, tensor_metas, live_leaves, wait_timeout
             )
-
-        values = []
-        for path, v in zip(meta.paths, meta.non_tensor_leaves):
-            if isinstance(v, _TensorMeta):
-                values.append(recv(path, v))
-            elif isinstance(v, _DTensorMeta):
-                tensor = recv(path, v.local)
-                values.append(DTensor(tensor, v.spec, requires_grad=False))
-            else:
-                # pyrefly: ignore [bad-argument-type]
-                values.append(v)
-
-        for work in works:
-            work.wait(wait_timeout)
-
-        return tree_unflatten(values, meta.treespec)
+        return self._recv_chunked(
+            src_rank, meta, tensor_metas, live_leaves, wait_timeout
+        )
