@@ -908,6 +908,98 @@ class ManagerIntegTest(TestCase):
         r0, r1 = results
         torch.testing.assert_close(r0, r1, check_device=False)
 
+    @parameterized.expand(
+        [
+            ("async_quorum", True),
+            ("sync_quorum", False),
+        ]
+    )
+    def test_init_sync_multi_rank_source_and_step0_grads(
+        self, name: str, use_async_quorum: bool
+    ) -> None:
+        lighthouse = LighthouseServer(
+            bind="[::]:0",
+            min_replicas=2,
+        )
+        self.addCleanup(lighthouse.shutdown)
+        num_replicas = 2
+        world_size = 2
+
+        with ThreadPoolExecutor(max_workers=num_replicas) as executor:
+            futures = {}
+            for replica_id in range(num_replicas):
+                runner = Runner(
+                    replica_id=replica_id,
+                    num_replicas=num_replicas,
+                    lighthouse_address=lighthouse.address(),
+                    event_injector=EventInjector(),
+                    world_size=world_size,
+                    manager_args={
+                        "use_async_quorum": use_async_quorum,
+                        "init_sync": True,
+                    },
+                    train_loop=init_sync_step0_loop,
+                )
+                futures[replica_id] = executor.submit(runner.run_replica)
+
+            for replica_id, fut in futures.items():
+                rank_results = cast(
+                    List[Tuple[Dict[str, int], Dict[str, int], torch.Tensor]],
+                    fut.result(),
+                )
+                self.assertEqual(len(rank_results), world_size)
+                for rank, (state_before, state_after, reduced) in enumerate(
+                    rank_results
+                ):
+                    expected_state = {"origin": 0, "rank": rank}
+                    self.assertEqual(
+                        state_before,
+                        expected_state,
+                        f"{replica_id=} {rank=} mixed or deferred init_sync state",
+                    )
+                    self.assertEqual(state_after, expected_state)
+                    torch.testing.assert_close(reduced, torch.tensor([15.0]))
+
+
+def init_sync_step0_loop(
+    rank: int,
+    store_port: int,
+    device: torch.device,
+    runner: Runner,
+    train_loop_args: Optional[dict[str, Any]] = None,
+) -> Tuple[Dict[str, int], Dict[str, int], torch.Tensor]:
+    with ExitStack() as stack:
+        state = {"origin": runner.replica_id, "rank": rank}
+
+        def load_state_dict(sd: Dict[str, int]) -> None:
+            state.clear()
+            state.update(sd)
+
+        manager = Manager(
+            pg=ProcessGroupGloo(),
+            min_replica_size=2,
+            load_state_dict=load_state_dict,
+            state_dict=lambda: dict(state),
+            replica_id=str(runner.replica_id),
+            store_addr="localhost",
+            store_port=store_port,
+            rank=rank,
+            world_size=runner.world_size,
+            lighthouse_addr=runner.lighthouse_address,
+            timeout=timedelta(seconds=10),
+            quorum_timeout=timedelta(seconds=10),
+            **runner.manager_args,
+        )
+        stack.callback(lambda: manager.shutdown(wait=False))
+
+        manager.start_quorum()
+        state_before = dict(state)
+        grad = torch.tensor([10.0 * (runner.replica_id + 1)], dtype=torch.float32)
+        manager.allreduce(grad, reduce_op=dist.ReduceOp.AVG).wait()
+        assert manager.should_commit()
+        return state_before, dict(state), grad
+    raise AssertionError("unreachable")
+
 
 def all_reduce_callback(
     rank: int,
