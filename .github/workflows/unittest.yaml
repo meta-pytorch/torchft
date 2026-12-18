@@ -4,7 +4,17 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   unittest:
@@ -45,23 +55,35 @@ jobs:
         # install python and protobuf
         conda create -n venv python=${{ matrix.python-version }} libprotobuf -y
         conda activate venv
-        python -m pip install --upgrade pip
+        python -m pip install -q uv
 
         # install recent version of Rust via rustup
         curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain=stable --profile=default -y
         . "$HOME/.cargo/env"
 
-        # Optionally install torch nightly, pulls latest CUDA from pip otherwise
+        # Install torch matching the runner's accelerator type.
         if [ "${{ matrix.torch-version }}" = "nightly" ]; then
-          pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu132
-        fi
-        if [ "${{ matrix.torch-version }}" = "stable" ]; then
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          if [ "${{ matrix.gpu-arch-type }}" = "cuda" ]; then
+            TORCH_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132"
+          else
+            TORCH_INDEX_URL="https://download.pytorch.org/whl/nightly/cpu"
+          fi
+          uv pip install --pre torch torchvision --index-url "$TORCH_INDEX_URL"
+        elif [ "${{ matrix.torch-version }}" = "stable" ]; then
+          TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu"
+          uv pip install torch --index-url "$TORCH_INDEX_URL"
         fi
 
-        # Install dependencies
-        pip install -e .[dev] -v
+        # Install dependencies while preserving the installed torch/torchvision build.
+        uv pip install -e ".[dev]" --extra-index-url "$TORCH_INDEX_URL" --index-strategy unsafe-best-match -v
 
-        # Run tests, retrying flaky integration tests
-        pytest -v --reruns 3 --reruns-delay 5
-        cargo test -v
+        # Run tests, retrying flaky integration tests. On the 4x A10G CUDA runner,
+        # skip pure-CPU Rust tests and slow pure-CPU Python tests already covered
+        # by all three CPU jobs.
+        if [ "${{ matrix.gpu-arch-type }}" = "cuda" ]; then
+          pytest -v --reruns 3 --reruns-delay 5 \
+            -k "not NormalGlooMultiPgTest and not BabyGlooMultiPgTest and not test_exit_on_stuck_callback"
+        else
+          pytest -v --reruns 3 --reruns-delay 5
+          cargo test -v
+        fi
