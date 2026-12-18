@@ -7,8 +7,10 @@
 import gc
 import json
 import os
+import signal
 import sys
 import threading
+import time
 import weakref
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -853,6 +855,46 @@ class ProcessGroupTest(TestCase):
         self.assertFalse(future_pipe_2.closed())
         assert p_2 is not None
         self.assertTrue(p_2.is_alive())
+
+    @skipIf(sys.platform == "win32", "needs SIGSTOP and fork")
+    def test_baby_gloo_shutdown_with_stuck_worker(self) -> None:
+        store = TCPStore(
+            host_name="localhost", port=0, is_master=True, wait_for_workers=False
+        )
+        store_addr = f"localhost:{store.port}/prefix"
+
+        # Use a timeout shorter than the Future listener's 10 second poll.
+        a = ProcessGroupBabyGloo(timeout=timedelta(seconds=5))
+        reconfigure_with_store(a, store_addr, 0, 1)
+        p = a._p
+        future_thread = a._future_thread
+        assert p is not None
+        assert p.pid is not None
+        assert future_thread is not None
+
+        # Simulate a worker that is stuck, e.g. in a collective that waits
+        # for a dead peer. It can't exit when the request pipe is closed, so
+        # shutdown() must wake the Future listener itself.
+        os.kill(p.pid, signal.SIGSTOP)
+
+        # A forked child (e.g. a DataLoader worker) holds copies of the pipe
+        # fds, so closing them in this process does not cause EOF.
+        child_pid = os.fork()
+        if child_pid == 0:
+            time.sleep(60)
+            os._exit(0)
+
+        try:
+            start = time.monotonic()
+            a.shutdown()
+            elapsed = time.monotonic() - start
+        finally:
+            p.kill()
+            os.kill(child_pid, signal.SIGKILL)
+            os.waitpid(child_pid, 0)
+
+        self.assertFalse(future_thread.is_alive())
+        self.assertLess(elapsed, 5.0)
 
     def test_baby_gloo_apis(self) -> None:
         store = TCPStore(
