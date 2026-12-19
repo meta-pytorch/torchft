@@ -1058,6 +1058,46 @@ class ProcessGroupTest(TestCase):
         finally:
             pg.unregister()
 
+    def test_register_with_bound_default_group(self) -> None:
+        # torch 2.15's default "nccl" backend binds the default group to a
+        # device, and new_group() inherits that device. Bind a gloo default
+        # group to cpu:1 to take the same path without an accelerator.
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        dummy_init_pg()
+        self.addCleanup(dist.destroy_process_group)
+        default_pg = dist.distributed_c10d._get_default_group()
+        bound_device = torch.device("cpu", 1)
+        default_pg.bound_device_id = bound_device
+
+        pg = ProcessGroupDummy(0, 1)
+        registered = pg.register("test_register_bound")
+        try:
+            self.assertIs(registered, pg)
+            self.assertIs(_resolve_process_group(cast(Any, pg.group_name)), pg)
+            self.assertEqual(default_pg.bound_device_id, bound_device)
+        finally:
+            pg.unregister()
+
+    def test_register_restores_the_bound_device_when_new_group_fails(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        dummy_init_pg()
+        self.addCleanup(dist.destroy_process_group)
+        default_pg = dist.distributed_c10d._get_default_group()
+        bound_device = torch.device("cpu", 1)
+        default_pg.bound_device_id = bound_device
+
+        def new_group(**kwargs: object) -> None:
+            self.assertIsNone(default_pg.bound_device_id)
+            raise RuntimeError("boom")
+
+        pg = ProcessGroupDummy(0, 1)
+        with patch.object(dist, "new_group", side_effect=new_group):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                pg.register("test_register_restore")
+        self.assertEqual(default_pg.bound_device_id, bound_device)
+
     def test_process_group_wrapper(self) -> None:
         pg = ProcessGroupDummy(0, 1)
         wrapper = ProcessGroupWrapper(pg=pg)
