@@ -473,21 +473,40 @@ class ProcessGroup(BaseProcessGroup):
 
         This should only be called once.
 
+        While it runs, this temporarily clears the default process group's
+        ``bound_device_id``, so it must not run concurrently with other use of
+        the default process group.
+
         Args:
             name: name must be a unique name for this process group
         """
 
         group_name = self._register(name)
 
-        return cast(
-            ProcessGroup,
-            dist.new_group(
-                ranks=[dist.get_rank()],
-                backend=group_name,
-                group_desc=group_name,
-                timeout=timedelta(seconds=60.0),  # this timeout isn't used
-            ),
-        )
+        # new_group() takes the device that the default group is bound to (torch
+        # 2.15's default "nccl" binds one, as does init_process_group(device_id=)),
+        # then asks the group that our backend returns, this object, for a c10d
+        # backend of that device. This object has none, so new_group() raises
+        # "No backend type associated with device type". Unbind the default
+        # group while new_group() runs (see the docstring for the concurrency
+        # rule).
+        # TODO: remove if https://github.com/pytorch/pytorch/pull/199231, which
+        # proposes to skip that lookup in torch, lands in every supported torch.
+        default_pg = dist.distributed_c10d._get_default_group()
+        bound_device = default_pg.bound_device_id
+        default_pg.bound_device_id = None
+        try:
+            return cast(
+                ProcessGroup,
+                dist.new_group(
+                    ranks=[dist.get_rank()],
+                    backend=group_name,
+                    group_desc=group_name,
+                    timeout=timedelta(seconds=60.0),  # this timeout isn't used
+                ),
+            )
+        finally:
+            default_pg.bound_device_id = bound_device
 
     @property
     # pyrefly: ignore [bad-override]
