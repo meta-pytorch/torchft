@@ -647,10 +647,24 @@ class Manager:
             ),
             state_dict_ready=state_dict_ready,
         )
-        if not self._use_async_quorum:
+        if not self._use_async_quorum or (
+            self._init_sync and allow_heal and self._step == 0
+        ):
             self.wait_quorum()
 
-            if self._healing:
+            # For synchronous quorums, eagerly apply any recovery before
+            # forward. For async quorums, only eagerly apply step-0 init_sync
+            # (where this replica is already a participating member of
+            # max_participants, i.e. _participating_replica_rank is not None,
+            # and recovery succeeded) so all participating replicas run step 0
+            # on the synced weights and contribute unzeroed gradients.
+            if self._healing and (
+                not self._use_async_quorum
+                or (
+                    self._participating_replica_rank is not None
+                    and self._pending_state_dict is not None
+                )
+            ):
                 # eagerly apply pending state_dict so we can run the forwards pass
                 self._apply_pending_state_dict()
 
@@ -938,6 +952,10 @@ class Manager:
         # synchronize on future
         assert self._quorum_future is not None, "must call step before should_commit"
         self._quorum_future.result()
+
+        if self._recovery_event is not None:
+            self._recovery_event.synchronize()
+            self._recovery_event = None
 
         pending_state_dict = self._pending_state_dict
 
