@@ -1058,6 +1058,40 @@ class ProcessGroupTest(TestCase):
         finally:
             pg.unregister()
 
+    def test_register_with_bound_default_group(self) -> None:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        dummy_init_pg()
+        self.addCleanup(dist.destroy_process_group)
+
+        default_pg = dist.distributed_c10d._get_default_group()
+        # Bind an indexed accelerator device (PyTorch 2.14 rejects CPU
+        # device_id in _new_process_group_helper; PyTorch 2.15+ nccl2 binds
+        # cuda by default) without requiring CUDA hardware.
+        bound_cuda = torch.device("cuda", 0)
+        cpu_device = torch.device("cpu")
+        default_pg.bound_device_id = bound_cuda
+
+        with _mock_accelerator("cuda"):
+            pg = ProcessGroupDummy(0, 1).register("test_bound_cuda")
+        try:
+            self.assertEqual(default_pg.bound_device_id, bound_cuda)
+            backend = pg._get_backend(bound_cuda)
+            self.assertFalse(backend.supports_splitting)
+            self.assertFalse(backend.supports_coalescing)
+            self.assertFalse(backend.supports_time_estimate)
+            self.assertFalse(backend._supports_time_estimate)
+            self.assertFalse(backend.supports_tensor_alloc(bound_cuda))
+            self.assertIs(pg.get_backend(bound_cuda), backend)
+            self.assertIs(pg._get_backend(cpu_device), backend)
+            self.assertIs(dist.get_backend_impl(pg, cpu_device), backend)
+
+            t = torch.zeros(10)
+            # pyrefly: ignore [missing-attribute]
+            _functional_collectives.all_reduce(t, "sum", pg).wait()
+        finally:
+            pg.unregister()
+
     def test_process_group_wrapper(self) -> None:
         pg = ProcessGroupDummy(0, 1)
         wrapper = ProcessGroupWrapper(pg=pg)

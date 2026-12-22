@@ -226,6 +226,32 @@ def reconfigure_with_store(
     pg.reconfigure(opts).wait()
 
 
+class _PlaceholderBackend:
+    """Minimal c10d Backend stub returned by ``ProcessGroup._get_backend()``.
+
+    Python ``ProcessGroup`` subclasses do not register C++ per-device backends,
+    but c10d calls ``pg._get_backend(device)`` during ``dist.new_group()`` when
+    the default group has a ``bound_device_id`` (PyTorch 2.14+ with
+    ``device_id`` and PyTorch 2.15+ nccl2 defaults) as well as for capability
+    checks (e.g. FSDP2 ``supports_tensor_alloc`` and coalescing).
+    """
+
+    supports_splitting: bool = False
+    supports_coalescing: bool = False
+    supports_shrinking: bool = False
+    supports_reconfigure: bool = False
+    supports_window: bool = False
+    supports_abort_hooks: bool = False
+    supports_time_estimate: bool = False
+    _supports_time_estimate: bool = False
+
+    def supports_tensor_alloc(self, device: torch.device) -> bool:
+        return False
+
+
+_PLACEHOLDER_BACKEND = _PlaceholderBackend()
+
+
 class ProcessGroup(BaseProcessGroup):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -445,6 +471,10 @@ class ProcessGroup(BaseProcessGroup):
 
     def getBackendName(self) -> str:
         raise NotImplementedError("not implemented")
+
+    # pyrefly: ignore [bad-override]
+    def _get_backend(self, device: torch.device) -> _PlaceholderBackend:
+        return _PLACEHOLDER_BACKEND
 
     def _register(self, name: str) -> str:
         group_name = f"{self.getBackendName()}:{name}"
