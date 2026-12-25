@@ -359,9 +359,9 @@ class PGTransport(CheckpointTransport[T]):
                 and local.device.type == self._device.type
             ):
                 t = _cast_tensor(local, torch.uint8)
-                assert (
-                    t.nbytes == m.nbytes
-                ), "inplace tensor storage must be the same size"
+                assert t.nbytes == m.nbytes, (
+                    "inplace tensor storage must be the same size"
+                )
                 inplace_works.append(
                     (self._pg.recv([t], src_rank, tag=3 + seq), pos, target)
                 )
