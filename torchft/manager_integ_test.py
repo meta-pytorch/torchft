@@ -37,7 +37,7 @@ from torch import nn, optim
 from torch._dynamo.utils import timed
 from torchft._torchft import LighthouseServer
 from torchft.checkpointing import HTTPTransport
-from torchft.ddp import DistributedDataParallel
+from torchft.ddp import DistributedDataParallel, PureDistributedDataParallel
 from torchft.local_sgd import DiLoCo, LocalSGD
 from torchft.manager import Manager
 from torchft.optim import OptimizerWrapper
@@ -907,6 +907,70 @@ class ManagerIntegTest(TestCase):
         print(results)
         r0, r1 = results
         torch.testing.assert_close(r0, r1, check_device=False)
+
+    def test_pure_ddp_averages_gradients(self) -> None:
+        lighthouse = LighthouseServer(
+            bind="[::]:0",
+            min_replicas=2,
+        )
+        num_replicas = 2
+        futures = []
+
+        with ThreadPoolExecutor(max_workers=num_replicas) as executor:
+            for replica_id in range(num_replicas):
+                runner = Runner(
+                    replica_id=replica_id,
+                    num_replicas=num_replicas,
+                    lighthouse_address=lighthouse.address(),
+                    event_injector=EventInjector(),
+                    train_loop=pure_ddp_backward,
+                )
+                futures.append(executor.submit(runner.run_replica))
+
+        grads = [fut.result()[0] for fut in futures]
+
+        lighthouse.shutdown()
+
+        # The local gradients are 1 and 3.
+        for grad in grads:
+            torch.testing.assert_close(grad, torch.full((1, 1), 2.0))
+
+
+def pure_ddp_backward(
+    rank: int,
+    store_port: int,
+    device: torch.device,
+    runner: Runner,
+    train_loop_args: dict[str, Any] = {},
+) -> Optional[torch.Tensor]:
+    with ExitStack() as stack:
+        manager = Manager(
+            pg=ProcessGroupGloo(),
+            min_replica_size=2,
+            use_async_quorum=False,
+            load_state_dict=lambda x: None,
+            state_dict=lambda: None,
+            replica_id=str(runner.replica_id),
+            store_addr="localhost",
+            store_port=store_port,
+            rank=rank,
+            world_size=runner.world_size,
+            lighthouse_addr=runner.lighthouse_address,
+            port=0,
+            init_sync=False,
+            timeout=timedelta(seconds=10),
+            quorum_timeout=timedelta(seconds=10),
+        )
+        stack.callback(lambda: manager.shutdown(wait=False))
+
+        m = nn.Linear(1, 1, bias=False)
+        model = PureDistributedDataParallel(manager, m)
+
+        manager.start_quorum()
+        inp = torch.full((1, 1), 1.0 + 2.0 * runner.replica_id)
+        model(inp).sum().backward()
+        return m.weight.grad
+    return None
 
 
 def all_reduce_callback(

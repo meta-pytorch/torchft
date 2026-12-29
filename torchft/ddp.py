@@ -113,7 +113,8 @@ class PureDistributedDataParallel(nn.Module):
 
         def post_grad_hook(p: torch.Tensor) -> None:
             if p.grad is not None:
-                manager.allreduce(p.grad)
+                # Wait for averaging and error reporting before the optimizer step.
+                manager.allreduce(p.grad).wait()
 
         for p in module.parameters():
             p.register_post_accumulate_grad_hook(post_grad_hook)
