@@ -37,6 +37,21 @@ class TestDDP(TestCase):
 
         self.assertEqual(manager.allreduce.call_count, len(list(m.parameters())))
 
+    def test_pure_ddp_reports_failed_reduction(self) -> None:
+        manager = create_autospec(Manager)
+        manager._logger = MagicMock()
+
+        class _FailingWork(Work):
+            def wait(self, timeout: Optional[timedelta] = None) -> bool:
+                raise RuntimeError("Connection closed by peer")
+
+        manager.allreduce = lambda tensor: _ManagedWork(manager, _FailingWork(), tensor)
+
+        m = PureDistributedDataParallel(manager, nn.Linear(3, 4))
+        m(torch.rand(2, 3)).mean().backward()
+
+        manager.report_error.assert_called()
+
     def test_ddp(self) -> None:
         manager = create_autospec(Manager)
 
