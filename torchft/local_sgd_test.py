@@ -181,6 +181,37 @@ class DiLoCoTest(TestCase):
             outer_opt_state = outer_optimizer.state_dict()
             self.assertEqual(len(outer_opt_state["state"]), parameter_count)
 
+    @parameterized.expand([("per_param", False), ("bucketized", True)])
+    def test_diloco_scalar_parameter(self, name: str, use_bucketization: bool) -> None:
+        # e.g. the logit_scale of CLIP
+        weight = nn.Parameter(torch.tensor([1.0, 2.0]))
+        scale = nn.Parameter(torch.tensor(3.0))
+        model = nn.ParameterDict({"weight": weight, "scale": scale})
+        inner_optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+        outer_optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+
+        manager = create_manager()
+        manager._use_async_quorum = False
+        manager.current_step.return_value = 0
+        manager.should_commit.return_value = True
+        with DiLoCo(
+            manager,
+            [model],
+            inner_optimizer,
+            outer_optimizer,
+            sync_every=1,
+            use_bucketization=use_bucketization,
+        ) as diloco:
+            (weight.sum() * scale).backward()
+            inner_optimizer.step()
+
+            # The inner step moves scale from 3.0 to 1.5 and the outer step goes
+            # half of the way from the backup to that value.
+            torch.testing.assert_close(scale.data, torch.tensor(2.25))
+            torch.testing.assert_close(
+                diloco._fragments[0].original_parameters, _params_dict(model)
+            )
+
     @parameterized.expand(
         [
             ("bucketized_should_use_fewer_calls", True, True),
